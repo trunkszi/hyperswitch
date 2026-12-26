@@ -8,8 +8,6 @@ set -uo pipefail
 # been disabling the tap. A run of this after granting permissions is what turns "it seems
 # to work" into an answer.
 
-cd "$(dirname "$0")/.."
-ROOT="$PWD"
 BUNDLE_ID="com.hyperswitch.HyperSwitch"
 FAILURES=0
 

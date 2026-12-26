@@ -4,11 +4,11 @@
 
 A keyboard-first app and window switcher for macOS. Hold a hotkey to browse running apps or windows with live thumbnails, then release to switch — similar in spirit to classic app switchers, rebuilt natively for current macOS.
 
-HyperSwitch is a menu-bar (agent) app: no Dock tile of its own by default, runs in the background, and opens Settings from the menu-bar icon.
+HyperSwitch runs in the background with a menu-bar icon and, by default, a Dock tile. Either can be hidden in **Settings → Appearance**; with both hidden, open HyperSwitch again to bring the menu-bar icon back.
 
 | | |
 |---|---|
-| **Version** | 1.0.1 |
+| **Version** | 1.0.2 |
 | **Platform** | macOS 26.0+, Apple Silicon (`arm64`) |
 | **Bundle ID** | `com.hyperswitch.HyperSwitch` |
 | **Languages** | English, Simplified Chinese |
@@ -18,7 +18,7 @@ HyperSwitch is a menu-bar (agent) app: no Dock tile of its own by default, runs 
 
 ## Screenshots
 
-Every Settings pane is available in English and Simplified Chinese. Switch the interface language in **Settings → General → Language**.
+Every Settings pane is available in English and Simplified Chinese. Switch the interface language in **Settings → About → Language**.
 
 | | English | 简体中文 |
 |---|---|---|
@@ -39,11 +39,11 @@ Every Settings pane is available in English and Simplified Chinese. Switch the i
 - Configurable delay, thumbnail size, appearance, and interaction options
 
 ### Settings
-- **General** — launch at login, language, presence / menu-bar behaviour
-- **App Switcher** — hotkeys, delay calibration, include filters
+- **General** — launch at login, window switcher hotkeys, delay and calibration, include filters, shortcut conflicts
+- **App Switcher** — ⌘ Tab replacement, delays, automatic activation
 - **Interaction** — keyboard and pointer behaviour while the switcher is open
-- **Appearance** — theme, colours, layout
-- **About** — version and permission status
+- **Appearance** — theme, colours, layout, Dock tile and menu-bar icon
+- **About** — version, language, permission status, restore defaults
 
 ---
 
@@ -89,9 +89,9 @@ open /Applications/HyperSwitch.app
 ./scripts/release.sh
 ```
 
-Produces `dist/HyperSwitch.dmg`. With a **Developer ID Application** certificate and Notary credentials (`HyperSwitchNotary` profile), the script also signs and notarizes. Otherwise it keeps a local / ad-hoc signature.
+Produces `dist/HyperSwitch.dmg`. With a **Developer ID Application** certificate and Notary credentials (`HyperSwitchNotary` profile), the script also signs and notarizes. Otherwise it keeps a local / ad-hoc signature. The copy in `/Applications` is not touched.
 
-Pushes to `main` run GitHub Actions, which publish the same DMG on [Releases](../../releases). CI builds are typically **ad-hoc signed**. After downloading a DMG from a browser or AirDrop, clear quarantine if Gatekeeper blocks it:
+Pushes to `main` run GitHub Actions, which run the unit tests and then publish the same DMG on [Releases](../../releases). CI builds are typically **ad-hoc signed**. After downloading a DMG from a browser or AirDrop, clear quarantine if Gatekeeper blocks it:
 
 ```bash
 xattr -d com.apple.quarantine /path/to/HyperSwitch.dmg
@@ -126,6 +126,11 @@ hyperswitch/
 │   ├── build.sh                # Generate project, build, install, sign
 │   ├── release.sh              # Release build + DMG (+ optional notarize)
 │   ├── setup-signing.sh        # Local self-signed identity for stable TCC
+│   ├── clean-install.sh        # Reset settings, permissions and identity, then rebuild
+│   ├── verify-hotkeys.sh       # Check the running app's tap and ⌘ Tab takeover
+│   ├── restore-system-hotkeys.swift  # Give ⌘ Tab back after a killed run
+│   ├── install-xcodegen.sh     # Pinned XcodeGen for CI
+│   ├── lib/                    # Bundle checks and signing shared by the scripts
 │   ├── make-icon.swift         # Generate iconset
 │   ├── extract-strings.py      # Report missing / stale localisation keys
 │   └── write-translations.py   # Regenerate Localizable.xcstrings
@@ -136,6 +141,7 @@ hyperswitch/
 │   ├── Switcher/               # Switcher UI, hotkeys, model
 │   ├── System/                 # AX, CGS, key codes
 │   ├── Thumbnails/             # ScreenCaptureKit thumbnails
+│   ├── UI/                     # Design tokens
 │   ├── Windows/                # Window index and actions
 │   └── Resources/              # Info.plist, entitlements, assets, strings
 └── Tests/HyperSwitchTests/
@@ -171,7 +177,7 @@ scripts/write-translations.py       # rewrite Localizable.xcstrings from the tab
 
 ## Uninstall
 
-1. Quit HyperSwitch from the menu-bar icon.
+1. Quit HyperSwitch from the menu-bar icon. This also returns ⌘ Tab to the system. If the app was killed instead, run `swift scripts/restore-system-hotkeys.swift` before step 3.
 2. `rm -rf /Applications/HyperSwitch.app`
 3. Optional: `defaults delete com.hyperswitch.HyperSwitch 2>/dev/null || true`
 

@@ -8,13 +8,12 @@ nonisolated enum PermissionLaunchAction: Equatable, Sendable {
 }
 
 /// Launch guidance is deliberately separate from the system permission request. A Debug
-/// or XCTest build has a different code signature often enough that prompting at launch
-/// becomes a prompt on every verification run.
+/// build has a different code signature often enough that prompting at launch becomes a
+/// prompt on every run.
 nonisolated enum PermissionLaunchPolicy {
     static func action(hasAccessibility: Bool,
-                       hasShownIntroduction: Bool,
-                       isRunningTests: Bool) -> PermissionLaunchAction {
-        guard !hasAccessibility, !hasShownIntroduction, !isRunningTests else { return .none }
+                       hasShownIntroduction: Bool) -> PermissionLaunchAction {
+        guard !hasAccessibility, !hasShownIntroduction else { return .none }
         return .showIntroduction
     }
 }

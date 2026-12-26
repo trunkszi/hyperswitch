@@ -4,11 +4,11 @@
 
 面向键盘的 macOS 应用 / 窗口切换器。按住快捷键浏览正在运行的应用或窗口（可带实时缩略图），松手即可切换。为当前 macOS 原生重写。
 
-HyperSwitch 是菜单栏代理（agent）应用：默认不占用 Dock，后台运行，通过菜单栏图标打开设置。
+HyperSwitch 在后台运行，默认同时显示菜单栏图标和 Dock 图标。两者都可以在 **设置 → 外观** 中隐藏；如果都隐藏了，再次打开 HyperSwitch 即可恢复菜单栏图标。
 
 | | |
 |---|---|
-| **版本** | 1.0.1 |
+| **版本** | 1.0.2 |
 | **平台** | macOS 26.0+，Apple Silicon（`arm64`） |
 | **Bundle ID** | `com.hyperswitch.HyperSwitch` |
 | **界面语言** | 英语、简体中文 |
@@ -18,7 +18,7 @@ HyperSwitch 是菜单栏代理（agent）应用：默认不占用 Dock，后台�
 
 ## 界面截图
 
-所有设置页均提供英语与简体中文两种界面。界面语言可在 **设置 → 通用 → 语言** 中切换。
+所有设置页均提供英语与简体中文两种界面。界面语言可在 **设置 → 关于 → 语言** 中切换。
 
 | | English | 简体中文 |
 |---|---|---|
@@ -39,11 +39,11 @@ HyperSwitch 是菜单栏代理（agent）应用：默认不占用 Dock，后台�
 - 可配置延迟、缩略图尺寸、外观与交互
 
 ### 设置
-- **通用** — 登录启动、语言、菜单栏 / 前台表现
-- **应用切换器** — 快捷键、延迟校准、包含范围
+- **通用** — 登录启动、窗口切换器快捷键、延迟与校准、包含范围、快捷键冲突
+- **应用切换器** — 接管 ⌘ Tab、延迟、自动激活
 - **交互** — 切换器打开时的键盘与指针行为
-- **外观** — 主题、颜色、布局
-- **关于** — 版本与权限状态
+- **外观** — 主题、颜色、布局、Dock 图标与菜单栏图标
+- **关于** — 版本、语言、权限状态、恢复默认值
 
 ---
 
@@ -89,9 +89,9 @@ open /Applications/HyperSwitch.app
 ./scripts/release.sh
 ```
 
-生成 `dist/HyperSwitch.dmg`。若有 **Developer ID Application** 证书及公证凭据（`HyperSwitchNotary`），脚本会额外签名并公证；否则保留本地 / ad-hoc 签名。
+生成 `dist/HyperSwitch.dmg`。若有 **Developer ID Application** 证书及公证凭据（`HyperSwitchNotary`），脚本会额外签名并公证；否则保留本地 / ad-hoc 签名。`/Applications` 中的副本不会被改动。
 
-推送到 `main` 时 GitHub Actions 会构建并把 DMG 发布到 [Releases](../../releases)。CI 产物通常为 **ad-hoc 签名**。从浏览器或 AirDrop 下载后若被 Gatekeeper 拦截，可先清除隔离标记：
+推送到 `main` 时 GitHub Actions 会先运行单元测试，再构建并把 DMG 发布到 [Releases](../../releases)。CI 产物通常为 **ad-hoc 签名**。从浏览器或 AirDrop 下载后若被 Gatekeeper 拦截，可先清除隔离标记：
 
 ```bash
 xattr -d com.apple.quarantine /path/to/HyperSwitch.dmg
@@ -126,6 +126,11 @@ hyperswitch/
 │   ├── build.sh                # 生成工程、构建、安装、签名
 │   ├── release.sh              # Release 构建 + DMG（可选公证）
 │   ├── setup-signing.sh        # 本地自签名，稳定 TCC
+│   ├── clean-install.sh        # 重置设置、权限与签名身份后重新构建
+│   ├── verify-hotkeys.sh       # 检查运行中应用的事件监听与 ⌘ Tab 接管
+│   ├── restore-system-hotkeys.swift  # 应用被强制结束后归还 ⌘ Tab
+│   ├── install-xcodegen.sh     # CI 使用的固定版本 XcodeGen
+│   ├── lib/                    # 脚本共用的产物检查与签名
 │   ├── make-icon.swift         # 生成 iconset
 │   ├── extract-strings.py      # 检查缺失 / 过期本地化键
 │   └── write-translations.py   # 根据表重写 Localizable.xcstrings
@@ -136,6 +141,7 @@ hyperswitch/
 │   ├── Switcher/               # 切换器 UI、快捷键、模型
 │   ├── System/                 # AX、CGS、键码
 │   ├── Thumbnails/             # ScreenCaptureKit 缩略图
+│   ├── UI/                     # 设计常量
 │   ├── Windows/                # 窗口索引与操作
 │   └── Resources/              # Info.plist、entitlements、资源、字符串
 └── Tests/HyperSwitchTests/
@@ -171,7 +177,7 @@ scripts/write-translations.py       # 按表重写 Localizable.xcstrings
 
 ## 卸载
 
-1. 从菜单栏图标退出 HyperSwitch。
+1. 从菜单栏图标退出 HyperSwitch，⌘ Tab 会同时归还给系统。如果应用是被强制结束的，请在第 3 步之前运行 `swift scripts/restore-system-hotkeys.swift`。
 2. `rm -rf /Applications/HyperSwitch.app`
 3. 可选：`defaults delete com.hyperswitch.HyperSwitch 2>/dev/null || true`
 

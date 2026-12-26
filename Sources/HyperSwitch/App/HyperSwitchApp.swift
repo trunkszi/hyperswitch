@@ -74,18 +74,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Permissions.shared.beginWatching()
         observePermissionChanges()
 
-        // Never trigger the system prompt at launch. Debug and XCTest builds frequently
-        // have new code signatures, so an automatic request becomes a repeated prompt on
+        // Never trigger the system prompt at launch. Debug builds frequently have new code
+        // signatures, so an automatic request becomes a repeated prompt on
         // the same machine. A first launch may show one in-app explanation; only its
         // explicit permission button asks macOS and opens System Settings.
-        let environment = ProcessInfo.processInfo.environment
-        let isRunningTests = environment["XCTestConfigurationFilePath"] != nil
-            || environment["XCTestBundlePath"] != nil
         let preferences = Preferences.shared
         if PermissionLaunchPolicy.action(
             hasAccessibility: Permissions.shared.hasAccessibility,
-            hasShownIntroduction: preferences.hasShownPermissionIntroduction,
-            isRunningTests: isRunningTests
+            hasShownIntroduction: preferences.hasShownPermissionIntroduction
         ) == .showIntroduction {
             preferences.hasShownPermissionIntroduction = true
             SettingsWindowController.shared.show(selecting: .about)
@@ -153,7 +149,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-
     /// Tears down what has an owner outside this object.
     ///
     /// Not `deinit`: under Swift 6 a deinitialiser is nonisolated and cannot touch
@@ -168,11 +163,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         Permissions.shared.stopWatching()
         hotKeys?.stop()
-        // `stop()` already does this. Repeated here because it is the one thing whose
-        // omission is felt outside this process: leaving the shortcut suppressed hands the
-        // user a Mac whose ⌘Tab does nothing, and `setSuppressed` writes only on a real
-        // change so the duplicate call costs a comparison.
-        SystemHotKeys.restore()
+        // Everything, not only the ⌘Tab that `stop()` has already returned: a switch to
+        // another desktop may be holding that desktop's hotkey at this moment.
+        SystemHotKeys.restoreAll()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

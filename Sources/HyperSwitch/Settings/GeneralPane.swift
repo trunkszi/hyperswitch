@@ -71,7 +71,7 @@ struct GeneralPane: View {
 
                 LabeledContent("Delay activation for") {
                     NumberField(value: $preferences.windowSwitcherDelay,
-                                range: 0...5000, unit: "ms")
+                                range: Preferences.delayRange, unit: "ms")
                 }
 
                 Button("Calibrate delay…") { showsCalibration = true }
@@ -108,7 +108,7 @@ struct GeneralPane: View {
                 if preferences.showFullSizePreviewOnHover {
                     LabeledContent("Full size preview delay") {
                         NumberField(value: $preferences.fullSizePreviewDelay,
-                                    range: 0...5000, unit: "ms")
+                                    range: Preferences.delayRange, unit: "ms")
                     }
                 }
                 Toggle(isOn: $preferences.shiftCyclesBackwards) {
@@ -154,7 +154,11 @@ struct GeneralPane: View {
             isPresented: $confirmsReset,
             titleVisibility: .visible
         ) {
-            Button("Restore Defaults", role: .destructive) { preferences.resetToDefaults() }
+            Button("Restore Defaults", role: .destructive) {
+                preferences.resetToDefaults()
+                // The Dock tile and the menu bar item change only when Presence is told.
+                Presence.apply()
+            }
             Button("Cancel", role: .cancel) {}
         }
     }

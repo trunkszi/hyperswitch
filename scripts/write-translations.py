@@ -75,8 +75,6 @@ TRANSLATIONS: dict[str, str] = {
         "用方向键在应用行与其窗口之间移动。",
     "ms on first activation": "毫秒（首次激活）",
     "ms on subsequent activations": "毫秒（后续激活）",
-    "The application row appears at once. Only the window previews wait, so a quick ⌘Tab stays quick.":
-        "应用行会立即出现，等待的只是窗口预览，所以快速按 ⌘Tab 依然很快。",
     "When activating an app without windows, try to open the default window":
         "激活没有窗口的应用时，尝试打开其默认窗口",
     "Automatically activate the current app after": "自动激活当前选中的应用，延迟",

@@ -75,14 +75,15 @@ enum SwitcherScreen: String, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
 
     /// Resolves to a concrete screen, falling back to the main one.
-    @MainActor
+    ///
     /// Optional, and every fallback stops at `NSScreen.main`.
     ///
     /// The previous version ended each branch with `NSScreen.screens[0]`, which traps on
-    /// an empty array — and this is read synchronously from the event-tap callback, so
+    /// an empty array, so
     /// "the display went away" (a clamshell close mid-hotkey, a docking station dropping
     /// out, screen sharing tearing down) would take the whole app with it. There is no
     /// sensible screen to substitute when there are none, so the caller is told so.
+    @MainActor
     var screen: NSScreen? {
         switch self {
         case .main:
@@ -134,6 +135,16 @@ nonisolated struct ModifierCombo: OptionSet, Sendable, Codable, Hashable {
     /// switcher itself to it would make backwards cycling unreachable.
     static let selectable: [ModifierCombo] = [.option, .control, .command, .function]
 
+    /// Whether a switcher can be bound to this combo.
+    ///
+    /// Bits outside the known five translate to no event flag at all, and a combo made only
+    /// of them would be satisfied by *every* keystroke: a plain Tab anywhere would open the
+    /// switcher. Shift alone is refused for the reason ``selectable`` gives.
+    var isUsableAsTrigger: Bool {
+        let known: ModifierCombo = [.control, .option, .command, .shift, .function]
+        return isSubset(of: known) && !subtracting(.shift).isEmpty
+    }
+
     nonisolated var eventFlags: CGEventFlags {
         var flags: CGEventFlags = []
         if contains(.control) { flags.insert(.maskControl) }
@@ -175,16 +186,24 @@ nonisolated struct ModifierCombo: OptionSet, Sendable, Codable, Hashable {
 
 /// Every user-facing setting, persisted to `UserDefaults`.
 ///
-/// Defaults are taken from the original HyperSwitch's own `HSDefaultPreferences.plist`
-/// (kept in `docs/reference/`) so the app behaves identically on first launch rather
-/// than requiring a setup pass.
+/// Defaults follow the original HyperSwitch's own `HSDefaultPreferences.plist`, so the app
+/// behaves as its users expect on first launch rather than requiring a setup pass.
+///
+/// The settings panes cannot produce an unusable value, but the domain is an ordinary plist
+/// that `defaults write`, a sync tool or an older version can put anything into, and the
+/// event tap acts on what is in it. So every value is checked where it is read, and one that
+/// cannot be used is reported and replaced by the default.
 @MainActor
 @Observable
 final class Preferences {
     static let shared = Preferences()
 
-    private let store = UserDefaults.standard
-    private init() {}
+    private let store: UserDefaults
+    @ObservationIgnored private var reportedKeys: Set<String> = []
+
+    init(store: UserDefaults = HostProcess.defaults) {
+        self.store = store
+    }
 
     /// Bumped whenever any setting is written.
     ///
@@ -309,7 +328,7 @@ final class Preferences {
     /// Milliseconds the modifier must stay held before the panel appears. Releasing
     /// inside this window is a "quick switch": it acts without ever showing UI.
     var windowSwitcherDelay: Int {
-        get { observed { int("windowSwitcherDelay", default: 80) } }
+        get { observed { int("windowSwitcherDelay", default: 80, in: Self.delayRange) } }
         set { write(newValue, "windowSwitcherDelay") }
     }
 
@@ -340,7 +359,7 @@ final class Preferences {
 
     /// Milliseconds the pointer must rest on a preview before it is blown up.
     var fullSizePreviewDelay: Int {
-        get { observed { int("fullSizePreviewDelay", default: 800) } }
+        get { observed { int("fullSizePreviewDelay", default: 800, in: Self.delayRange) } }
         set { write(newValue, "fullSizePreviewDelay") }
     }
 
@@ -365,7 +384,7 @@ final class Preferences {
 
     /// Candidate count at which search and visual grouping become useful.
     var searchThreshold: Int {
-        get { observed { min(max(int("searchThreshold", default: 9), 5), 30) } }
+        get { observed { int("searchThreshold", default: 9, in: 5...30) } }
         set { write(min(max(newValue, 5), 30), "searchThreshold") }
     }
 
@@ -400,17 +419,17 @@ final class Preferences {
         set { write(newValue, "appSwitcherPreviewsEnabled") }
     }
 
-    /// Milliseconds before the preview row appears the first time ⌘Tab is used. The
-    /// application row is immediate; only the previews wait, so a fast ⌘Tab stays fast.
+    /// Milliseconds before the panel appears the first time ⌘Tab is used. Releasing ⌘
+    /// sooner switches without drawing anything, so a fast ⌘Tab stays fast.
     var appSwitcherDelayFirst: Int {
-        get { observed { int("appSwitcherDelayFirst", default: 500) } }
+        get { observed { int("appSwitcherDelayFirst", default: 500, in: Self.delayRange) } }
         set { write(newValue, "appSwitcherDelayFirst") }
     }
 
     /// Shorter on subsequent uses, once the user is evidently browsing rather than
     /// flicking between two applications.
     var appSwitcherDelaySubsequent: Int {
-        get { observed { int("appSwitcherDelaySubsequent", default: 300) } }
+        get { observed { int("appSwitcherDelaySubsequent", default: 300, in: Self.delayRange) } }
         set { write(newValue, "appSwitcherDelaySubsequent") }
     }
 
@@ -425,7 +444,7 @@ final class Preferences {
     }
 
     var autoActivateDelay: Int {
-        get { observed { int("autoActivateDelay", default: 500) } }
+        get { observed { int("autoActivateDelay", default: 500, in: Self.autoActivateRange) } }
         set { write(newValue, "autoActivateDelay") }
     }
 
@@ -442,7 +461,8 @@ final class Preferences {
         get {
             observed {
                 guard let components = store.array(forKey: "backgroundColor") as? [Double],
-                      components.count == 4
+                      components.count == 4,
+                      components.allSatisfy({ (0...1).contains($0) })
                 else { return Self.defaultBackgroundColor }
                 return NSColor(srgbRed: components[0], green: components[1],
                                blue: components[2], alpha: components[3])
@@ -479,12 +499,14 @@ final class Preferences {
 
     /// Width in points of one window preview.
     var thumbnailSize: Double {
-        get { observed { double("thumbnailSize", default: 185) } }
+        get { observed { double("thumbnailSize", default: 185, in: Self.thumbnailRange) } }
         set { write(min(max(newValue, Self.thumbnailRange.lowerBound),
                         Self.thumbnailRange.upperBound), "thumbnailSize") }
     }
 
     static let thumbnailRange: ClosedRange<Double> = 90...360
+    static let delayRange = 0...5_000
+    static let autoActivateRange = 0...10_000
 
     var thumbnailQuality: ThumbnailQuality {
         get { observed { enumValue("thumbnailQuality", default: .high) } }
@@ -548,15 +570,17 @@ final class Preferences {
     ///
     /// The login item lives outside the domain, so it is unregistered explicitly.
     func resetToDefaults() {
-        // Ahead of the wipe, because the record of having taken the system's ⌘Tab lives in
+        // Ahead of the wipe, because the record of the system hotkeys being held lives in
         // this same domain. Clearing it first would strand that shortcut switched off with
         // nothing left in the app that knows to give it back — a reset that breaks ⌘Tab
         // system-wide is the exact opposite of what the button promises.
-        SystemHotKeys.restore()
-        if let domain = Bundle.main.bundleIdentifier {
-            store.removePersistentDomain(forName: domain)
+        SystemHotKeys.restoreAll()
+        store.removePersistentDomain(forName: HostProcess.defaultsDomain)
+        if LoginItem.isEnabled {
+            launchAtLogin = false
+        } else {
+            loginItemFailure = nil
         }
-        LoginItem.setEnabled(false)
         revision &+= 1
         HotKeyState.shared.publish(preferences: hotKeySnapshot)
     }
@@ -571,8 +595,24 @@ final class Preferences {
         store.object(forKey: key) as? Int ?? fallback
     }
 
-    private func double(_ key: String, default fallback: Double) -> Double {
-        store.object(forKey: key) as? Double ?? fallback
+    private func int(_ key: String, default fallback: Int, in range: ClosedRange<Int>) -> Int {
+        let value = int(key, default: fallback)
+        return range.contains(value) ? value : rejected(key, using: fallback)
+    }
+
+    private func double(_ key: String, default fallback: Double,
+                        in range: ClosedRange<Double>) -> Double {
+        guard let value = store.object(forKey: key) as? Double else { return fallback }
+        // `contains` is false for NaN, which `min` and `max` would hand straight through.
+        return range.contains(value) ? value : rejected(key, using: fallback)
+    }
+
+    /// Reported once per key: these are read on every redraw.
+    private func rejected<T>(_ key: String, using fallback: T) -> T {
+        if reportedKeys.insert(key).inserted {
+            Log.app.error("stored \(key, privacy: .public) is unusable; using the default")
+        }
+        return fallback
     }
 
     private func enumValue<T: RawRepresentable>(_ key: String, default fallback: T) -> T
@@ -585,6 +625,7 @@ final class Preferences {
 
     private func modifiers(_ key: String, default fallback: ModifierCombo) -> ModifierCombo {
         guard let raw = store.object(forKey: key) as? UInt else { return fallback }
-        return ModifierCombo(rawValue: raw)
+        let combo = ModifierCombo(rawValue: raw)
+        return combo.isUsableAsTrigger ? combo : rejected(key, using: fallback)
     }
 }

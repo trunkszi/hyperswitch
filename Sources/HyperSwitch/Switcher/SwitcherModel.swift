@@ -5,8 +5,8 @@ import Observation
 ///
 /// The controller owns the session — hotkeys, timers, committing — and this owns the
 /// *state* of that session. Keeping the two apart is what makes the switcher testable:
-/// `dumpSwitcher` reads this object, and every assertion about "which card is selected
-/// after two Tabs" is an assertion about ``step(_:)`` rather than about an event tap.
+/// "which card is selected after two Tabs" is a question about ``step(_:)`` rather than
+/// about an event tap.
 ///
 /// The two selection indices are `-1` when their row is empty and never index out of
 /// range, whatever the caller assigns. That is enforced on *read*, not on write, so the
@@ -168,8 +168,7 @@ final class SwitcherModel {
     /// Drops everything a finished session was holding.
     ///
     /// `mode` is left alone on purpose: it belongs to the session that is starting, and
-    /// `begin(mode:…)` assigns it before anything is drawn. Clearing it here would only
-    /// make a dump taken between sessions misreport which one just ended.
+    /// `begin(mode:…)` assigns it before anything is drawn.
     ///
     /// Thumbnails are released here rather than kept warm for the next invocation. They
     /// are megabytes of `CGImage` per window and they go stale the moment the user does

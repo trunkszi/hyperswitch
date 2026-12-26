@@ -90,6 +90,21 @@ nonisolated final class InteractionFeaturesTests: XCTestCase {
         XCTAssertEqual(moving.update(candidate: 9, point: .zero, time: 1), .waiting)
     }
 
+    /// Every delay the pane offers has to be reachable by a pointer that simply stays put.
+    func testTheFullSizePreviewAppearsAtEveryOfferedDelay() {
+        for delay in [0, 800, 1_200, 2_000, 5_000] {
+            var intent = HoverIntentTracker.preview(delayMilliseconds: delay)
+            var time = 0.0
+            var decision = intent.update(candidate: 7, point: .zero, time: time)
+            while decision == .waiting {
+                time += 0.0501
+                decision = intent.update(candidate: 7, point: .zero, time: time)
+            }
+            XCTAssertEqual(decision, .ready, "\(delay) ms")
+            XCTAssertEqual(time, Double(delay) / 1_000, accuracy: 0.06, "\(delay) ms")
+        }
+    }
+
     func testQuitConfirmationRequiresSameTargetWithinDeadline() {
         var state = QuitConfirmationState(window: 0.9)
         XCTAssertFalse(state.request(targetPID: 41, time: 10))
@@ -240,32 +255,21 @@ nonisolated final class InteractionFeaturesTests: XCTestCase {
         XCTAssertEqual(
             PermissionLaunchPolicy.action(
                 hasAccessibility: false,
-                hasShownIntroduction: false,
-                isRunningTests: false
+                hasShownIntroduction: false
             ),
             .showIntroduction
         )
         XCTAssertEqual(
             PermissionLaunchPolicy.action(
                 hasAccessibility: false,
-                hasShownIntroduction: false,
-                isRunningTests: true
-            ),
-            .none
-        )
-        XCTAssertEqual(
-            PermissionLaunchPolicy.action(
-                hasAccessibility: false,
-                hasShownIntroduction: true,
-                isRunningTests: false
+                hasShownIntroduction: true
             ),
             .none
         )
         XCTAssertEqual(
             PermissionLaunchPolicy.action(
                 hasAccessibility: true,
-                hasShownIntroduction: false,
-                isRunningTests: false
+                hasShownIntroduction: false
             ),
             .none
         )

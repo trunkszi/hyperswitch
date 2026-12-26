@@ -83,13 +83,13 @@ final class HotKeyMonitor {
             logTapFailure("no keyboard tap: Accessibility is not granted, so hotkeys are inert")
             // Without a tap there is nothing to displace the system switcher with, so the
             // shortcut has to go back — otherwise ⌘Tab is a dead key with no explanation.
-            SystemHotKeys.restore()
+            SystemHotKeys.restoreCommandTab()
             return
         }
 
         guard tap.install() else {
             logTapFailure("CGEvent.tapCreate returned nil; Accessibility may have just been revoked")
-            SystemHotKeys.restore()
+            SystemHotKeys.restoreCommandTab()
             return
         }
 
@@ -111,7 +111,7 @@ final class HotKeyMonitor {
         // outage that began before this stop.
         loggedTapFailure = false
         // Nothing left to intercept ⌘Tab with.
-        SystemHotKeys.restore()
+        SystemHotKeys.restoreCommandTab()
     }
 
     /// Reports a failed install once per outage instead of once per retry.
@@ -162,9 +162,8 @@ final class HotKeyMonitor {
     /// **A quarter of a second, not two.** The interval is not a politeness setting, it is
     /// the length of the outage: for as long as a disabled tap goes unnoticed, every ⌘Tab
     /// reaches the system switcher. At two seconds a single timeout was worth up to eight
-    /// stray presses, which is exactly what the user saw. The check itself is one
-    /// `CGEvent.tapIsEnabled` against our own port — a Mach message to our own process —
-    /// plus, at most, one comparison against the system shortcut's state.
+    /// stray presses, which is exactly what the user saw. The check itself is a few short
+    /// requests to the WindowServer: whether the tap is enabled, and whether ⌘Tab is off.
     private func startHealthChecks() {
         // Idempotent rather than invalidate-and-rebuild, because `start()` now calls this on
         // every attempt including the ones the timer itself provoked. Rebuilding would let a
@@ -191,19 +190,15 @@ final class HotKeyMonitor {
     /// — because those are three separate call sites that all have to be remembered, and
     /// the one that gets forgotten leaves either a dead ⌘Tab or a system switcher popping
     /// up over ours. One place that re-asserts the truth four times a second cannot be
-    /// forgotten, and `setSuppressed` writes only when the state actually differs.
+    /// forgotten, and the claim writes only when the state actually differs.
     ///
-    /// The "not ours" half goes through `restore()`, never `setSuppressed(false)`. The
-    /// latter means "switch ⌘Tab on", and from here it ran four times a second whenever
-    /// previews were off — so a user who had turned the system shortcut off themselves had
-    /// it switched back on behind their back, and kept switched on however often they
-    /// turned it off again. `restore()` acts only on a suppression this app made, and
-    /// returns the shortcut to what it was before that.
+    /// The "not ours" half releases a claim rather than switching ⌘Tab on: a user who had
+    /// turned the system shortcut off themselves must find it still off.
     private func syncSystemHotKeys() {
         if Preferences.shared.appSwitcherPreviewsEnabled && tap.isEnabled {
-            SystemHotKeys.setSuppressed(true)
+            SystemHotKeys.suppressCommandTab()
         } else {
-            SystemHotKeys.restore()
+            SystemHotKeys.restoreCommandTab()
         }
     }
 }
@@ -269,26 +264,22 @@ private nonisolated final class HotKeyTap: @unchecked Sendable {
                 let tap = Unmanaged<HotKeyTap>.fromOpaque(refcon).takeUnretainedValue()
                 return tap.handle(type: type, event: event)
             },
-            // Unretained is safe: the tap cannot outlive this object, because the only
-            // thing that removes the run loop source is its own uninstall().
+            // Unretained is safe: this object lives as long as the process, and uninstall()
+            // invalidates the port, after which the callback is never entered again.
             userInfo: Unmanaged.passUnretained(self).toOpaque()
         ) else { return false }
 
         let thread = TapThread()
         thread.start()
         guard let loop = thread.waitUntilReady() else {
-            thread.cancel()
+            thread.stop()
+            CFMachPortInvalidate(created)
             return false
         }
 
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, created, 0)
         CFRunLoopAddSource(loop, source, .commonModes)
         CGEvent.tapEnable(tap: created, enable: true)
-        // The thread is parked in a timed `CFRunLoopRunInMode`, so a source added from
-        // outside is not picked up until the current wait returns. Waking it makes the tap
-        // live now rather than up to a quarter of a second from now.
-        CFRunLoopWakeUp(loop)
-
         lock.lock()
         port = created
         lock.unlock()
@@ -309,9 +300,10 @@ private nonisolated final class HotKeyTap: @unchecked Sendable {
             CFRunLoopRemoveSource(loop, source, .commonModes)
         }
         source = nil
-        // The thread's loop returns from its timed wait, sees the cancellation and exits.
-        thread?.cancel()
-        if let loop = thread?.loop { CFRunLoopWakeUp(loop) }
+        // Disabling alone leaves the tap registered with the WindowServer, so every rebuild
+        // would add one more.
+        if let port { CFMachPortInvalidate(port) }
+        thread?.stop()
         thread = nil
     }
 
@@ -358,22 +350,12 @@ private nonisolated final class HotKeyTap: @unchecked Sendable {
         let isRepeat = type == .keyDown
             && event.getIntegerValueField(.keyboardEventAutorepeat) != 0
 
-        let state = HotKeyState.shared
-        let decision = HotKeyPolicy.decide(type: type, keyCode: keyCode, flags: flags,
-                                           text: text, timestamp: timestamp,
-                                           isRepeat: isRepeat,
-                                           state: state.current)
-        // Applied before the action is dispatched, not after it runs: the next keystroke can
-        // arrive before the main actor has even been scheduled. See `HotKeyStateEdit`.
-        state.apply(decision.edit)
-
-        if let action = decision.action {
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    SwitcherController.shared.perform(action)
-                }
-            }
+        let decision = HotKeyState.shared.decide { snapshot in
+            HotKeyPolicy.decide(type: type, keyCode: keyCode, flags: flags,
+                                text: text, timestamp: timestamp,
+                                isRepeat: isRepeat, state: snapshot)
         }
+        if let action = decision.action { perform(action) }
 
         return decision.swallow ? nil : Unmanaged.passUnretained(event)
     }
@@ -383,53 +365,18 @@ private nonisolated final class HotKeyTap: @unchecked Sendable {
     /// swallowing every key. Cancel rather than commit: acting on a selection whose
     /// keystrokes we may have missed is the worse of the two.
     private func endSessionAfterOutage() {
-        HotKeyState.shared.apply(.endSession)
+        let decision = HotKeyState.shared.decide { _ in
+            HotKeyDecision(swallow: false, action: .cancel, edit: .endSession)
+        }
+        if let action = decision.action { perform(action) }
+    }
+
+    /// The main queue keeps these in the order the tap decided them, which is what lets
+    /// ``HotKeyState`` count them off.
+    private func perform(_ action: HotKeyAction) {
         DispatchQueue.main.async {
-            MainActor.assumeIsolated {
-                if SwitcherController.shared.isActive { SwitcherController.shared.cancel() }
-            }
+            MainActor.assumeIsolated { SwitcherController.shared.perform(action) }
         }
-    }
-}
-
-/// A thread whose only job is to own a run loop the tap can live on.
-///
-/// `Thread` rather than a `DispatchQueue`: a `CGEventTap` needs a `CFRunLoop`, and a queue
-/// has none of its own that outlives a single block.
-private nonisolated final class TapThread: Thread, @unchecked Sendable {
-    private let ready = DispatchSemaphore(value: 0)
-    private let loopLock = NSLock()
-    private var storedLoop: CFRunLoop?
-
-    /// The loop, once the thread has published it. Read from the main actor.
-    var loop: CFRunLoop? {
-        loopLock.lock(); defer { loopLock.unlock() }
-        return storedLoop
-    }
-
-    override func main() {
-        Thread.current.name = "com.hyperswitch.HyperSwitch.hotkey-tap"
-        loopLock.lock()
-        storedLoop = CFRunLoopGetCurrent()
-        loopLock.unlock()
-        ready.signal()
-
-        // A bare `CFRunLoopRun()` returns immediately while the loop has no sources, and the
-        // source is added by the installer *after* this signals — so the thread would exit
-        // in the gap. A timed wait in a loop has no such race and gives `cancel()` a
-        // guaranteed point at which it is noticed.
-        while !isCancelled {
-            _ = CFRunLoopRunInMode(.defaultMode, 0.25, false)
-        }
-    }
-
-    /// Blocks until the thread has a run loop to hand out. Called once, from the installer.
-    func waitUntilReady() -> CFRunLoop? {
-        // 2 seconds is a formality — the thread publishes its loop as its first statement —
-        // but it means a scheduler pathology degrades to "no hotkeys" rather than to a
-        // permanently blocked launch.
-        guard ready.wait(timeout: .now() + 2) == .success else { return nil }
-        return loop
     }
 }
 

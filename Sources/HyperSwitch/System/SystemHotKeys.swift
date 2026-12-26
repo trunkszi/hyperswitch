@@ -49,8 +49,9 @@ nonisolated enum SystemHotKeys {
                              UnsafeMutablePointer<unichar>,
                              UnsafeMutablePointer<Int32>) -> Int32).self)
 
-    private static let commandTab: Int32 = 1
-    private static let commandShiftTab: Int32 = 2
+    /// ⌘Tab and ⇧⌘Tab. Separate identifiers that have to be taken together: with one left
+    /// on, "previous application" would open the native switcher while "next" opened ours.
+    static let commandTabPair: [Int32] = [1, 2]
 
     // MARK: - "Switch to Desktop N"
 
@@ -88,6 +89,8 @@ nonisolated enum SystemHotKeys {
         var virtualKey: unichar = 0
         var modifiers: Int32 = 0
         guard value(id, &equivalent, &virtualKey, &modifiers) == 0 else { return nil }
+        // 0xFFFF is the table's "no key": the identifier exists but nothing is bound to it.
+        guard virtualKey != 0xFFFF else { return nil }
         return (CGKeyCode(virtualKey), modifiers)
     }
 
@@ -95,120 +98,51 @@ nonisolated enum SystemHotKeys {
         _isEnabled?(id).boolValue ?? false
     }
 
-    static func setEnabled(_ id: Int32, _ enabled: Bool) {
-        _ = _setEnabled?(id, DarwinBoolean(enabled))
-    }
-
-    // MARK: - Crash-safe bookkeeping
-
-    /// Set while the shortcut is ours, cleared once it has been given back.
-    ///
-    /// The whole point is the case where neither happens: the process is killed, or panics,
-    /// while the shortcut is off. Nothing would restore it, and the user is left with a Mac
-    /// whose ⌘Tab does nothing and no way to connect that to an app that is no longer
-    /// running. ``restoreAfterUnexpectedExit()`` reads this at launch and hands the shortcut
-    /// back before anything else can decide to take it again.
-    private static let suppressedKey = "systemCommandTabSuppressed"
-
-    /// What the shortcut was set to before we first touched it.
-    private static let wasEnabledKey = "systemCommandTabWasEnabled"
-
     /// True when the SPI is present at all. False makes every other call here a no-op.
     static var isAvailable: Bool { _setEnabled != nil && _isEnabled != nil }
 
-    /// Whether the system switcher is currently off.
-    ///
-    /// Read from the WindowServer rather than from our own bookkeeping, because the two can
-    /// disagree: another application can take the same shortcut, and a user can change it in
-    /// System Settings while we are running.
-    static var isSuppressed: Bool {
-        guard let isEnabled = _isEnabled else { return false }
-        return !isEnabled(commandTab).boolValue
-    }
-
     // MARK: - Control
 
-    /// Brings the system switcher to the requested state, writing only when it differs.
-    ///
-    /// The write is skipped when the state already matches so this can be called from a
-    /// quarter-second health check without touching the WindowServer four times a second.
-    static func setSuppressed(_ suppressed: Bool) {
-        guard let setEnabled = _setEnabled, let isEnabled = _isEnabled else { return }
-
-        let defaults = UserDefaults.standard
-        if suppressed {
-            // Recorded before the first suppression only. Re-reading it on every call would
-            // capture our own suppression as "what it was before", and the shortcut would
-            // never be given back.
-            if !defaults.bool(forKey: suppressedKey) {
-                defaults.set(isEnabled(commandTab).boolValue, forKey: wasEnabledKey)
-            }
+    private struct WindowServerTable: SymbolicHotKeyTable {
+        func isEnabled(_ id: Int32) -> Bool { SystemHotKeys.isEnabled(id) }
+        func setEnabled(_ id: Int32, _ enabled: Bool) {
+            _ = SystemHotKeys._setEnabled?(id, DarwinBoolean(enabled))
         }
-
-        let target = !suppressed
-        guard isEnabled(commandTab).boolValue != target
-            || isEnabled(commandShiftTab).boolValue != target
-        else {
-            // This branch is the one the quarter-second health check takes almost every
-            // time, so the bookkeeping is held to the same "only when it differs" rule as
-            // the WindowServer write — an unconditional `set` here was four preference
-            // writes a second for the life of the process.
-            if defaults.bool(forKey: suppressedKey) != suppressed {
-                defaults.set(suppressed, forKey: suppressedKey)
-            }
-            return
-        }
-
-        // ⇧⌘Tab is a separate identifier and has to be taken with its partner. Left enabled,
-        // "previous application" would open the native switcher while "next application"
-        // opened ours.
-        _ = setEnabled(commandTab, DarwinBoolean(target))
-        _ = setEnabled(commandShiftTab, DarwinBoolean(target))
-        defaults.set(suppressed, forKey: suppressedKey)
-
-        Log.hotkeys.debug("system ⌘Tab \(suppressed ? "suppressed" : "restored", privacy: .public)")
     }
 
-    /// Hands the shortcut back if a previous run of this app died holding it.
+    /// The only writer of system hotkeys in the app. See ``SymbolicHotKeyClaims``.
+    static let claims = SymbolicHotKeyClaims(table: WindowServerTable(),
+                                             store: HostProcess.defaults)
+
+    /// Keeps the system switcher off.
     ///
-    /// Called once at launch, before anything decides to suppress again. Restoring to the
-    /// *recorded* value rather than unconditionally to "enabled" matters for the user who
-    /// had already turned ⌘Tab off themselves; handing them back a shortcut they had
-    /// deliberately disabled would be its own small bug.
+    /// Called from a quarter-second health check, and writes only when something differs.
+    static func suppressCommandTab() {
+        guard isAvailable else { return }
+        claims.hold(commandTabPair, enabled: false)
+    }
+
+    /// Gives ⌘Tab back in the state the user had it, and only if this app took it.
+    ///
+    /// Someone who had switched it off themselves in System Settings gets it back off.
+    static func restoreCommandTab() {
+        guard isAvailable else { return }
+        claims.release(commandTabPair)
+    }
+
+    /// Gives back everything held, ⌘Tab and borrowed desktop hotkeys alike. For quitting.
+    static func restoreAll() {
+        guard isAvailable else { return }
+        claims.releaseAll()
+    }
+
+    /// Hands back whatever a previous run died holding.
+    ///
+    /// Called once at launch, before anything can claim again. ``InstanceLock`` is what
+    /// makes "a claim on disk at launch" mean "a crash" rather than "another running copy".
     static func restoreAfterUnexpectedExit() {
-        guard UserDefaults.standard.bool(forKey: suppressedKey) else { return }
-        Log.hotkeys.error("previous run exited while holding the system ⌘Tab; restoring it")
-        giveBack()
-    }
-
-    /// Gives the shortcut back. For termination and for revoked permissions.
-    ///
-    /// Gated on our own bookkeeping and nothing else. Falling back to "…or it looks
-    /// suppressed" was wrong in a way that is easy to miss: a user who had switched ⌘Tab
-    /// off themselves in System Settings, and never let this app take it, would have had it
-    /// switched back **on** the first time the tap failed to install — this app reaching in
-    /// and undoing a deliberate system setting it was never asked to touch. If we did not
-    /// suppress it, it is not ours to restore.
-    static func restore() {
-        guard UserDefaults.standard.bool(forKey: suppressedKey) else { return }
-        giveBack()
-    }
-
-    /// Returns the shortcut to its recorded state and gives up the claim on it.
-    ///
-    /// Both halves, separately. This used to be `setSuppressed(!wasEnabled)`, which is
-    /// right for the shortcut but wrong for the bookkeeping whenever the user had ⌘Tab
-    /// off before we arrived: "restore to off" *is* `setSuppressed(true)`, which records
-    /// the claim as still held. Every clean quit then looked like a crash to the next
-    /// launch, and `restoreAfterUnexpectedExit` logged an exit that never happened.
-    private static func giveBack() {
-        let defaults = UserDefaults.standard
-        let wasEnabled = defaults.object(forKey: wasEnabledKey) as? Bool ?? true
-        if wasEnabled {
-            setSuppressed(false)
-        }
-        // A user who had it off gets it back off, which is how we found it: there is
-        // nothing to write to the WindowServer, only the claim to drop.
-        defaults.set(false, forKey: suppressedKey)
+        guard isAvailable, !claims.isEmpty else { return }
+        Log.hotkeys.error("previous run exited while holding system hotkeys; restoring them")
+        claims.releaseAll()
     }
 }

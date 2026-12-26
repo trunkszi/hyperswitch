@@ -3,6 +3,9 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
+# shellcheck source=scripts/lib/bundle.sh
+source scripts/lib/bundle.sh
+
 DIST="$ROOT/dist"
 APP_NAME="HyperSwitch"
 NOTARY_PROFILE="${NOTARY_PROFILE:-HyperSwitchNotary}"
@@ -19,32 +22,18 @@ VERSION=$(grep 'MARKETING_VERSION:' project.yml | head -1 | sed 's/.*"\(.*\)".*/
 DMG="$DIST/$APP_NAME.dmg"
 
 echo "==> Building Release $VERSION"
-CONFIG=Release "$ROOT/scripts/build.sh" >/dev/null
-APP="/Applications/$APP_NAME.app"
+CONFIG=Release INSTALL=0 "$ROOT/scripts/build.sh"
+APP="$ROOT/.build/Signed/$APP_NAME.app"
 [ -d "$APP" ] || { echo "==> Build did not produce $APP"; exit 1; }
 
-if codesign -d --entitlements - --xml "$APP" 2>/dev/null | grep -q "get-task-allow"; then
-  echo "==> REFUSING: the bundle carries get-task-allow."
-  echo "    CODE_SIGN_INJECT_BASE_ENTITLEMENTS must be NO for Release in project.yml."
-  exit 1
-fi
-
-if find "$APP/Contents/MacOS" -maxdepth 1 -type f \
-    \( -name '*.debug.dylib' -o -name '__preview.dylib' \) | grep -q .; then
-  echo "==> REFUSING: the Release bundle carries Xcode debug/preview dylibs."
-  exit 1
-fi
-
 echo "==> Re-signing for distribution"
-DEV_ID=$(security find-identity -v -p codesigning 2>/dev/null \
-  | grep "Developer ID Application" | head -1 | sed 's/.*"\(.*\)"/\1/' || true)
+IDENTITIES=$(security find-identity -v -p codesigning 2>/dev/null)
+DEV_ID=$(sed -n 's/.*"\(Developer ID Application.*\)"/\1/p' <<<"$IDENTITIES" | sed -n 1p)
 
 if [ -n "$DEV_ID" ]; then
   echo "    identity: $DEV_ID"
-  codesign --force --deep --timestamp --options runtime \
-    --sign "$DEV_ID" \
-    --entitlements Sources/HyperSwitch/Resources/HyperSwitch.entitlements \
-    "$APP"
+  sign_bundle "$APP" "$DEV_ID" --timestamp
+  require_shippable_bundle "$APP"
   DISTRIBUTABLE=yes
 else
   echo "    No 'Developer ID Application' certificate found — keeping the local signature."
@@ -88,7 +77,7 @@ fi
 
 echo
 echo "==> Verification"
-codesign --verify --deep --strict --verbose=2 "$APP" 2>&1 | sed 's/^/    /'
+codesign --verify --strict --verbose=2 "$APP" 2>&1 | sed 's/^/    /'
 echo "    Gatekeeper:"
 spctl -a -vv -t exec "$APP" 2>&1 | sed 's/^/      /' || true
 echo "    Disk image:"

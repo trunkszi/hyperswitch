@@ -122,23 +122,6 @@ enum WindowActions {
         }
     }
 
-    /// Asks an application to open a new window.
-    ///
-    /// Sent as a synthetic ⌘N to the target rather than driven through its File menu:
-    /// menu structure and item titles vary per application and per language, whereas
-    /// ⌘N is near-universal for this.
-    static func newWindow(for application: NSRunningApplication) {
-        application.activate(options: [.activateAllWindows])
-
-        // A short hop lets activation land first; a key event sent to an application
-        // that is not yet frontmost is dropped.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-            postKey(keyCode: newWindowKeyCode,
-                    flags: .maskCommand,
-                    to: application.processIdentifier)
-        }
-    }
-
     /// Quits an application the way ⌘Q does.
     ///
     /// `terminate()` sends the Apple event, so an application with unsaved work puts up

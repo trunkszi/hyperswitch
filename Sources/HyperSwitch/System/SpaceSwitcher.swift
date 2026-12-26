@@ -59,11 +59,14 @@ enum SpaceSwitcher {
             return true
         }
 
-        // Only reachable when the hotkey cannot serve: a desktop past the sixteen macOS
-        // defines, or the SPI declining to hand over a binding.
+        // A newer switch has replaced this one; moving the display now would fight it.
+        guard !Task.isCancelled else { return false }
+
+        // Reached when the hotkey cannot serve — a desktop past the sixteen macOS defines,
+        // the SPI declining to hand over a binding — or was posted and moved nothing.
         let crossed = await activationFollow(to: destination, window: window, pid: pid)
         Log.windows.debug("""
-            hotkey route unavailable; activation follow \(crossed ? "crossed" : "failed") in \
+            hotkey route did not cross; activation follow crossed=\(crossed) in \
             \(Int((ProcessInfo.processInfo.systemUptime - started) * 1000)) ms
             """)
         return crossed
@@ -105,9 +108,8 @@ enum SpaceSwitcher {
               let binding = SystemHotKeys.binding(for: hotKey)
         else { return false }
 
-        let wasEnabled = SystemHotKeys.isEnabled(hotKey)
-        if !wasEnabled { SystemHotKeys.setEnabled(hotKey, true) }
-        defer { if !wasEnabled { SystemHotKeys.setEnabled(hotKey, false) } }
+        SystemHotKeys.claims.borrow(hotKey)
+        defer { SystemHotKeys.claims.giveBack(hotKey) }
 
         let down = CGEvent(keyboardEventSource: nil, virtualKey: binding.key, keyDown: true)
         down?.flags = binding.flags
@@ -128,7 +130,7 @@ enum SpaceSwitcher {
         let visible = CGS.currentSpaces()
         guard !visible.isEmpty else { return false }
         for window in CGS.applicationWindows(pid: pid) {
-            // The same floor the window index uses, so a toolbar strip or a 64×64 helper
+            // A floor, so a toolbar strip or a 64×64 helper
             // surface cannot count as "the application is already here".
             guard window.frame.width >= 200, window.frame.height >= 200 else { continue }
             if CGS.spaces(forWindow: window.id).contains(where: { visible.contains($0) }) {
@@ -144,14 +146,26 @@ enum SpaceSwitcher {
     /// fires at the *start* of the transition, and Accessibility cannot see the target
     /// window until it has finished.
     private static func settled(on destination: UInt64, within milliseconds: Int) async -> Bool {
-        let deadline = ProcessInfo.processInfo.systemUptime + Double(milliseconds) / 1000
-        while ProcessInfo.processInfo.systemUptime < deadline {
-            if CGS.isCurrent(space: destination) { return true }
-            // 20 ms rather than 50: this poll sits directly in the latency the user feels
-            // between letting go of ⌘ and the window appearing, and the check is one
-            // `CGSCopyManagedDisplaySpaces` — cheap enough that the finer grain is free.
-            try? await Task.sleep(for: .milliseconds(20))
+        // 20 ms rather than 50: this poll sits directly in the latency the user feels
+        // between letting go of ⌘ and the window appearing, and the check is one
+        // `CGSCopyManagedDisplaySpaces` — cheap enough that the finer grain is free.
+        await poll(every: .milliseconds(20), within: .milliseconds(milliseconds)) {
+            CGS.isCurrent(space: destination)
         }
-        return CGS.isCurrent(space: destination)
+    }
+
+    /// Repeats a check until it holds, the budget runs out, or the task is cancelled.
+    ///
+    /// Cancellation has to end the loop. A cancelled task's sleeps return at once, so a poll
+    /// that ignores it stops waiting and spins on the main actor for the rest of its budget —
+    /// and every new switch cancels the one before it.
+    static func poll(every interval: Duration, within budget: Duration,
+                     until holds: () -> Bool) async -> Bool {
+        let deadline = ContinuousClock.now + budget
+        while !holds() {
+            guard ContinuousClock.now < deadline else { return false }
+            do { try await Task.sleep(for: interval) } catch { return false }
+        }
+        return true
     }
 }

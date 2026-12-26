@@ -1,48 +1,68 @@
 #!/usr/bin/env swift
 
-// Hands the system's ⌘Tab back, for the cases the app itself cannot cover.
+// Hands back the system hotkeys HyperSwitch was holding when it was killed.
 //
-// HyperSwitch switches the native shortcut off with `CGSSetSymbolicHotKeyEnabled` while it
-// is running, and restores it on termination and at the next launch. Neither of those helps
-// when the process is killed outright and *not* relaunched — which is exactly what a
-// rebuild does, and what a `pkill` during development does. Left alone, the user is handed
-// a Mac whose ⌘Tab does nothing and no running application to connect that to.
+// The app restores them itself when it quits and at its next launch. This is for when neither
+// happens. Quit HyperSwitch first: a running copy takes them straight back.
 //
-// The identifiers are the ones the app uses, and they were measured rather than looked up:
-// walking `CGSGetSymbolicHotKeyValue` over every identifier and keeping those whose virtual
-// key code is 48 (Tab) returns exactly 1 (⌘Tab) and 2 (⇧⌘Tab) on macOS 26.
+//   restore-system-hotkeys.swift            put back what the app recorded
+//   restore-system-hotkeys.swift --force    nothing recorded, but switch ⌘Tab on anyway
+//
+// It acts on the app's own record (`SymbolicHotKeyClaims`) and removes only that record.
+// Someone who had ⌘Tab switched off before installing HyperSwitch gets it back off.
 
+import CoreGraphics
 import Foundation
 
 typealias SetFn = @convention(c) (Int32, DarwinBoolean) -> Int32
 typealias IsEnabledFn = @convention(c) (Int32) -> DarwinBoolean
 
-let framework = "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"
-guard let handle = dlopen(framework, RTLD_LAZY),
-      let setSymbol = dlsym(handle, "CGSSetSymbolicHotKeyEnabled"),
-      let isSymbol = dlsym(handle, "CGSIsSymbolicHotKeyEnabled")
-else {
-    FileHandle.standardError.write(Data("CGS symbolic hot key SPI unavailable\n".utf8))
+func fail(_ message: String) -> Never {
+    FileHandle.standardError.write(Data((message + "\n").utf8))
     exit(1)
 }
+
+let everywhere = UnsafeMutableRawPointer(bitPattern: -2) // RTLD_DEFAULT
+guard let setSymbol = dlsym(everywhere, "CGSSetSymbolicHotKeyEnabled"),
+      let isSymbol = dlsym(everywhere, "CGSIsSymbolicHotKeyEnabled")
+else { fail("CGS symbolic hot key SPI unavailable") }
 
 let setEnabled = unsafeBitCast(setSymbol, to: SetFn.self)
 let isEnabled = unsafeBitCast(isSymbol, to: IsEnabledFn.self)
 
-let commandTab: Int32 = 1
-let commandShiftTab: Int32 = 2
+guard let store = UserDefaults(suiteName: "com.hyperswitch.HyperSwitch") else {
+    fail("could not open HyperSwitch's settings")
+}
 
-if isEnabled(commandTab).boolValue && isEnabled(commandShiftTab).boolValue {
-    print("system ⌘Tab already enabled")
+let claimsKey = "symbolicHotKeyClaims"
+let legacySuppressedKey = "systemCommandTabSuppressed" // 1.0.1 and earlier
+let legacyWasEnabledKey = "systemCommandTabWasEnabled"
+
+var originals: [Int32: Bool] = [:]
+for (key, value) in store.dictionary(forKey: claimsKey) ?? [:] {
+    if let id = Int32(key), let enabled = value as? Bool { originals[id] = enabled }
+}
+if originals.isEmpty, store.bool(forKey: legacySuppressedKey) {
+    let wasEnabled = store.object(forKey: legacyWasEnabledKey) as? Bool ?? true
+    originals = [1: wasEnabled, 2: wasEnabled]
+}
+if originals.isEmpty, CommandLine.arguments.contains("--force") {
+    originals = [1: true, 2: true]
+}
+
+guard !originals.isEmpty else {
+    print("HyperSwitch is not holding any system hotkeys; nothing to restore "
+          + "(⌘Tab \(isEnabled(1).boolValue ? "on" : "off"); --force switches it on)")
     exit(0)
 }
 
-_ = setEnabled(commandTab, true)
-_ = setEnabled(commandShiftTab, true)
+for (id, enabled) in originals where isEnabled(id).boolValue != enabled {
+    _ = setEnabled(id, DarwinBoolean(enabled))
+}
+let refused = originals.filter { isEnabled($0.key).boolValue != $0.value }.keys.sorted()
+// The record stays when something could not be put back, for the next attempt.
+guard refused.isEmpty else { fail("the system refused to restore hotkeys \(refused)") }
 
-// Clear the app's own bookkeeping too, so its next launch does not "restore" over a state
-// that is already correct.
-UserDefaults.standard.removePersistentDomain(forName: "com.hyperswitch.HyperSwitch")
-
-print("system ⌘Tab restored: ⌘Tab=\(isEnabled(commandTab).boolValue) "
-      + "⇧⌘Tab=\(isEnabled(commandShiftTab).boolValue)")
+for key in [claimsKey, legacySuppressedKey, legacyWasEnabledKey] { store.removeObject(forKey: key) }
+store.synchronize()
+print("restored system hotkeys \(originals.keys.sorted()); ⌘Tab is \(isEnabled(1).boolValue ? "on" : "off")")
