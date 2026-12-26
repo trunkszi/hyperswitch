@@ -104,21 +104,6 @@ final class SwitcherPanel {
 
     var isVisible: Bool { panel.isVisible }
 
-    /// Whether the panel is currently *transparent to clicks*.
-    ///
-    /// Exposed for the regression test behind the "windows stop working after Mission
-    /// Control" report: an ordered-in panel keeps hit-testing however faded it is, so
-    /// "not visible to the eye" and "not eating clicks" are different questions.
-    var isClickThrough: Bool { panel.ignoresMouseEvents }
-    var alpha: Double { panel.alphaValue }
-
-    /// The window ID, for `screencapture -l` and the debug bridge.
-    ///
-    /// `nil` while hidden: a window number for a window that is not on screen captures a
-    /// blank image, and reporting one would make a failed presentation look like a
-    /// successful one.
-    var windowNumber: Int? { panel.isVisible ? panel.windowNumber : nil }
-
     /// Measures the content, centres it on `screen` and puts it up.
     ///
     /// Safe to call again while already visible — that is how the panel re-fits itself

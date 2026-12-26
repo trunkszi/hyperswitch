@@ -226,6 +226,13 @@ nonisolated enum HoverIntentDecision: Equatable, Sendable {
     case abandoned
 }
 
+/// Wraps an offset that may be out of range — it was chosen before the list existed — into
+/// `0..<count`, or -1 for an empty list.
+nonisolated func wrappedIndex(_ index: Int, count: Int) -> Int {
+    guard count > 0 else { return -1 }
+    return ((index % count) + count) % count
+}
+
 /// Decides whether a pointer has settled enough to justify an expensive large capture.
 nonisolated struct HoverIntentTracker: Sendable {
     private let stableRadius: CGFloat
@@ -241,6 +248,15 @@ nonisolated struct HoverIntentTracker: Sendable {
         self.stableRadius = max(0, stableRadius)
         self.dwell = max(0, dwell)
         self.timeout = max(0, timeout)
+    }
+
+    /// For the full-size preview, at the delay the user configured.
+    ///
+    /// The pointer gets a fixed allowance to come to rest, on top of the delay. Counting the
+    /// delay against the allowance would make every setting at or past it unreachable.
+    static func preview(delayMilliseconds: Int) -> HoverIntentTracker {
+        let dwell = Double(max(0, delayMilliseconds)) / 1_000
+        return HoverIntentTracker(stableRadius: 6, dwell: dwell, timeout: dwell + 1.2)
     }
 
     mutating func update(candidate newCandidate: CGWindowID,

@@ -154,8 +154,8 @@ struct NumberField: View {
     /// Shows `value` until something is typed, then the draft.
     ///
     /// Deliberately not a `@State` seeded in `onAppear`: that flashes a 0 on the first
-    /// frame and goes stale whenever the value changes from elsewhere — the stepper,
-    /// Restore Defaults, the debug bridge.
+    /// frame and goes stale whenever the value changes from elsewhere — the stepper
+    /// or Restore Defaults.
     private var fieldValue: Binding<Int> {
         Binding(get: { draft ?? value }, set: { draft = $0 })
     }

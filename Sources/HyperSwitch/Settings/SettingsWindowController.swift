@@ -60,7 +60,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         }
     }
 
-    /// The three panes that hold actual settings.
+    /// The panes that hold actual settings.
     static var primary: [SettingsTab] { [.general, .appSwitcher, .interaction, .appearance] }
 
     /// Demoted into a second group: About is not part of daily use, and separating it
@@ -91,14 +91,6 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     /// Whether the window exists *and* is on screen. A closed window is kept alive, so
     /// `window != nil` is not the same question.
     var isOpen: Bool { window?.isVisible ?? false }
-
-    /// The CoreGraphics window number, for `screencapture -l <id>` during testing.
-    /// `nil` while the window is closed, since capturing an off-screen window yields a
-    /// stale or empty image rather than an error.
-    var windowNumber: Int? {
-        guard let window, window.isVisible else { return nil }
-        return window.windowNumber
-    }
 
     func show(selecting tab: SettingsTab) {
         selection.current = tab

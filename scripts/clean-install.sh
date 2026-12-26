@@ -34,8 +34,9 @@ if pgrep -x HyperSwitch >/dev/null 2>&1; then
   sleep 0.3
 fi
 
-echo "==> Making sure the system ⌘Tab is back"
-swift "$ROOT/scripts/restore-system-hotkeys.swift" 2>&1 | sed 's/^/    /' || true
+# Before the settings go: the record of what is being held is one of them.
+echo "==> Making sure the system hotkeys are back"
+swift "$ROOT/scripts/restore-system-hotkeys.swift"
 
 echo "==> Removing the installed bundle"
 rm -rf "$APP"
@@ -58,7 +59,7 @@ tccutil reset PostEvent "$BUNDLE_ID" 2>/dev/null | sed 's/^/    /' || true
 
 echo "==> Deleting the old signing keychain"
 security delete-keychain "$KEYCHAIN_REF" 2>/dev/null || true
-rm -f "$KEYCHAIN" 2>/dev/null || true
+rm -f "$KEYCHAIN" "$HOME/Library/Application Support/HyperSwitch/signing-keychain-password"
 
 echo "==> Clearing derived data"
 rm -rf "$ROOT/.build/DerivedData"

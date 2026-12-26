@@ -146,36 +146,18 @@ actor AXCore {
 
     // MARK: - Window control
 
-    /// Brings a window forward and its application with it.
-    ///
-    /// Unhides the application first. A hidden application (⌘H) still owns its windows
-    /// and they still appear in the switcher, but its window elements are not raisable
-    /// while it is hidden — so without this the most visible thing the app does would
-    /// quietly fail for exactly the windows the user could not otherwise get back to.
-    ///
-    /// Then retries: `kAXWindowsAttribute` is filtered to the current Space, and
-    /// activating an application drags the display to the Space its window is on, but the
-    /// switch is animated and the window does not become enumerable the instant it is
-    /// asked for. Issuing that activation is `raise`'s own job — this was lifted from a
-    /// sibling project whose callers switched the Space themselves first, and none of ours
-    /// does, so without it the loop hands `findWindow` identical inputs twelve times over
-    /// and is certain to fail.
-    ///
-    /// `kAXFocusedAttribute` proved non-settable on every window tested, so focus is
-    /// established with `AXRaise` plus an explicit activation rather than by setting it.
-    /// Bumped by every `raise`, so an older one can tell it has been superseded.
-    ///
-    /// Cancelling the caller's `Task` is *not* enough, and is in fact worse than nothing:
-    /// every sleep in this file is `try? await Task.sleep`, and `try?` swallows the
-    /// `CancellationError`. A cancelled raise therefore does not stop — it races through
-    /// its remaining attempts and all three `confirmFrontmost` rounds with no delays at
-    /// all, firing its `kAXFrontmost` writes back to back. It steals focus *faster*.
-    ///
-    /// So supersession is checked explicitly, immediately before each write.
+    /// Bumped by every `raise` and `activate`, so an older one can tell it has been superseded.
     private var raiseEpoch = 0
 
-    /// True while `epoch` is still the most recent raise.
-    private func isCurrentRaise(_ epoch: Int) -> Bool { epoch == raiseEpoch }
+    /// Whether a raise may still touch anything: it is the most recent one and its task has
+    /// not been cancelled.
+    ///
+    /// Asked immediately before each write. The sleeps in this file are `try? await`, which
+    /// swallows cancellation, so without the second half a cancelled raise would not stop —
+    /// it would race through its remaining rounds with no delays, taking focus faster.
+    private func isCurrentRaise(_ epoch: Int) -> Bool {
+        epoch == raiseEpoch && !Task.isCancelled
+    }
 
     /// Brings an application forward without naming a window.
     ///
@@ -240,7 +222,22 @@ actor AXCore {
             element, kAXMainAttribute as CFString, kCFBooleanTrue) == .success
     }
 
-    /// Brings one window forward, retrying while its Space settles.
+    /// Brings a window forward and its application with it.
+    ///
+    /// Unhides the application first. A hidden application (⌘H) still owns its windows
+    /// and they still appear in the switcher, but its window elements are not raisable
+    /// while it is hidden — so without this the most visible thing the app does would
+    /// quietly fail for exactly the windows the user could not otherwise get back to.
+    ///
+    /// Then retries: `kAXWindowsAttribute` is filtered to the current Space, and
+    /// activating an application drags the display to the Space its window is on, but the
+    /// switch is animated and the window does not become enumerable the instant it is
+    /// asked for. A caller that has not crossed already needs this method to issue that
+    /// activation: without it the loop hands `findWindow` identical inputs twelve times over
+    /// and is certain to fail.
+    ///
+    /// `kAXFocusedAttribute` proved non-settable on every window tested, so focus is
+    /// established with `AXRaise` plus an explicit activation rather than by setting it.
     ///
     /// - Parameter crossSpaces: Whether a window that turns out to live on another Space may
     ///   pull the display over to it. False for a *preview* raise made while the switcher
@@ -250,6 +247,9 @@ actor AXCore {
     @discardableResult
     func raise(window id: CGWindowID, pid: pid_t, attempts: Int = 12,
                crossSpaces: Bool = true) async -> Bool {
+        // Before taking the epoch: a raise cancelled on its way here would otherwise
+        // supersede the newer one that replaced it.
+        guard !Task.isCancelled else { return false }
         raiseEpoch &+= 1
         let epoch = raiseEpoch
 
@@ -331,6 +331,7 @@ actor AXCore {
         // `activeSpaceDidChangeNotification`, which cancels that session. Respect the
         // same `crossSpaces` decision on the fallback path as on attempt zero; otherwise
         // the parameter only delays the forbidden activation until the retry loop ends.
+        guard isCurrentRaise(epoch) else { return false }
         guard crossSpaces else {
             Log.windows.debug("raise: preview window \(id) stayed unreachable; not crossing Spaces")
             return false
@@ -465,42 +466,6 @@ actor AXCore {
             }
         }
         Log.windows.error("could not close window \(id)")
-        return false
-    }
-
-    /// Minimises or restores a window, retrying while the window server is busy.
-    ///
-    /// The retry is what makes "restore all windows" restore more than one of them.
-    /// Un-minimising plays the genie animation, and a write aimed at a second window
-    /// while the first is still animating comes back `cannotComplete`. Without a retry
-    /// that window is simply left minimised, silently — measured on two minimised
-    /// TextEdit windows, where only the first ever came back.
-    @discardableResult
-    func setMinimized(_ minimized: Bool, window id: CGWindowID, pid: pid_t) async -> Bool {
-        let attempts = 8
-        for attempt in 0..<attempts {
-            let result: AXError
-            if let element = findWindow(id: id, pid: pid) {
-                // Settability varies per window — a utility panel reported AXMinimized as
-                // non-settable — so ask before setting rather than assuming.
-                var settable: DarwinBoolean = false
-                AXUIElementIsAttributeSettable(element, kAXMinimizedAttribute as CFString, &settable)
-                result = settable.boolValue
-                    ? AXUIElementSetAttributeValue(element, kAXMinimizedAttribute as CFString,
-                                                   minimized ? kCFBooleanTrue : kCFBooleanFalse)
-                    : .attributeUnsupported
-            } else {
-                result = .invalidUIElement
-            }
-
-            if result == .success { return true }
-            // A window that cannot carry the attribute at all will not start doing so.
-            if result == .attributeUnsupported { return false }
-            if attempt < attempts - 1 {
-                try? await Task.sleep(for: .milliseconds(70))
-            }
-        }
-        Log.windows.error("could not set minimized=\(minimized) on window \(id)")
         return false
     }
 

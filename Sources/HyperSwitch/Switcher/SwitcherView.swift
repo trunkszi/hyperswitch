@@ -19,14 +19,6 @@ struct SwitcherView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
-    /// The namespace the selection lens travels in.
-    ///
-    /// Exactly one card carries the lens at a time and every card offers it the same id, so
-    /// when the selection moves SwiftUI has a shape leaving one position and the same shape
-    /// arriving at another — which it resolves by *morphing* rather than by cross-fading.
-    /// That is the whole reason the highlight slides instead of blinking, and it is the one
-    /// thing here that no version of macOS before 26 could draw.
-
     /// Transparent margin reserved around the plate.
     ///
     /// The panel sets `hasShadow = false` — AppKit derives a borderless window's shadow
@@ -119,10 +111,9 @@ struct SwitcherView: View {
     /// The drop shadow, drawn as its own layer with the plate's footprint punched out.
     ///
     /// A plain `.shadow()` on the plate is wrong here, and subtly so. SwiftUI draws the
-    /// blur *behind* the content, and this content is deliberately translucent — the
-    /// shipping tint is 55 % black — so the darkest part of the shadow shows straight
-    /// through the middle of the panel and adds roughly 17 % extra black to whatever
-    /// colour was chosen in Appearance. Masking the shape's own area out leaves only the
+    /// blur *behind* the content, and this content is deliberately translucent, so the
+    /// darkest part of the shadow shows straight through the middle of the panel and
+    /// darkens whatever colour was chosen in Appearance. Masking the shape's own area out leaves only the
     /// part that was ever meant to be seen: the halo around the edge.
     private var halo: some View {
         let shape = RoundedRectangle(cornerRadius: Design.panelRadius, style: .continuous)

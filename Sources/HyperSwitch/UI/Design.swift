@@ -94,32 +94,6 @@ enum Design {
     static let badgeFont = Font.system(.caption, weight: .semibold)
     static let comfortTitleFont = Font.system(.body)
     static let comfortTitleSelectedFont = Font.system(.body, weight: .bold)
-
-    // MARK: Motion
-
-    /// The panel arriving. A short spring rather than a fade, because the panel appears
-    /// *after* the selection has already advanced — it should read as catching up with
-    /// the user, not as an animation they have to wait through.
-    static let appear = Animation.spring(response: 0.22, dampingFraction: 0.82)
-
-    /// The selection moving between cards. Fast and non-springy: overshoot on a highlight
-    /// that the user is stepping through at key-repeat speed turns into visible wobble.
-    static let focus = Animation.easeOut(duration: 0.12)
-
-    /// The animation for the user's chosen dismissal style, or `nil` to leave instantly.
-    ///
-    /// `nil` is a real answer, not a missing one: `HideAnimation.none` exists precisely so
-    /// the panel can vanish on the same frame the modifier is released, and handing back
-    /// a zero-duration animation instead would still cost a transaction.
-    static func hideAnimation(_ kind: HideAnimation) -> Animation? {
-        switch kind {
-        case .none: nil
-        case .fadeOut: .easeIn(duration: 0.12)
-        // Slightly longer than the fade: a scale that finishes in 120 ms reads as a
-        // glitch, whereas an opacity change at the same duration does not.
-        case .scaleDown: .easeIn(duration: 0.16)
-        }
-    }
 }
 
 extension View {

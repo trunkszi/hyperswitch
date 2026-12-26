@@ -5,8 +5,8 @@ import SwiftUI
 /// The first toggle is not a display option: with it on we intercept ⌘Tab and draw the
 /// switcher ourselves, and with it off the system's own switcher is left completely
 /// untouched. Everything below only exists inside our version, which is why it all greys
-/// out together — see ``Preferences/appSwitcherPreviewsEnabled`` and PLAN §3.1 for why
-/// drawing our own is the only option: Dock's switcher is a single full-screen window that
+/// out together — see ``Preferences/appSwitcherPreviewsEnabled``. Drawing our
+/// own is the only option: Dock's switcher is a single full-screen window that
 /// exposes neither the strip's position nor which application is selected.
 struct AppSwitcherPane: View {
     @State private var preferences = Preferences.shared
@@ -30,14 +30,14 @@ struct AppSwitcherPane: View {
                     // reads as two unrelated settings.
                     VStack(alignment: .leading, spacing: 6) {
                         NumberField(value: $preferences.appSwitcherDelayFirst,
-                                    range: 0...5000, unit: "ms on first activation")
+                                    range: Preferences.delayRange, unit: "ms on first activation")
                         NumberField(value: $preferences.appSwitcherDelaySubsequent,
-                                    range: 0...5000, unit: "ms on subsequent activations")
+                                    range: Preferences.delayRange, unit: "ms on subsequent activations")
                     }
                 }
                 .disabled(!previewsOn)
             } header: { EmptyView() } footer: {
-                Text("The application row appears at once. Only the window previews wait, so a quick ⌘Tab stays quick.")
+                Text("Releasing the modifier before the delay elapses switches straight away, without showing the switcher.")
             }
 
             Section {
@@ -52,7 +52,7 @@ struct AppSwitcherPane: View {
                     }
                     Spacer(minLength: 8)
                     NumberField(value: $preferences.autoActivateDelay,
-                                range: 0...10000, unit: "ms", digits: 5,
+                                range: Preferences.autoActivateRange, unit: "ms", digits: 5,
                                 isEnabled: preferences.autoActivateEnabled)
                 }
                 .disabled(!previewsOn)

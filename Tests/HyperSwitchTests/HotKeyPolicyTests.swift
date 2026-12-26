@@ -282,16 +282,27 @@ nonisolated final class HotKeyPolicyTests: XCTestCase {
                               state: HotKeySnapshot()), .pass)
     }
 
+    func testAHeldTabDoesNotRestartACalibrationSample() {
+        var state = HotKeySnapshot()
+        state.isCalibrating = true
+        func press(isRepeat: Bool) -> HotKeyDecision {
+            HotKeyPolicy.decide(type: .keyDown, keyCode: KeyCodes.tab, flags: .maskAlternate,
+                                text: "", timestamp: 9, isRepeat: isRepeat, state: state)
+        }
+        XCTAssertEqual(press(isRepeat: false).action, .calibrationTrigger(timestamp: 9))
+        XCTAssertEqual(press(isRepeat: true), HotKeyDecision(swallow: true, action: nil))
+    }
+
     // MARK: - The optimistic edit
 
     /// The reason the edit exists: ⌘Tab⇥⇥ arrives faster than the main actor is scheduled,
     /// so the second Tab has to see a session that the first one has not yet actually
     /// opened. Without this the second press re-triggers instead of stepping.
     func testBeginningASessionInTheStoreMakesTheNextKeyASessionKey() {
-        let store = HotKeyState.shared
-        defer { store.apply(.endSession) }
-
-        store.apply(.beginSession(.command))
+        let store = HotKeyState()
+        _ = store.decide { _ in
+            HotKeyDecision(swallow: true, action: nil, edit: .beginSession(.command))
+        }
 
         let snapshot = store.current
         XCTAssertTrue(snapshot.isActive)
@@ -305,9 +316,10 @@ nonisolated final class HotKeyPolicyTests: XCTestCase {
     }
 
     func testEndingASessionInTheStoreClearsTheModifierAndLatch() {
-        let store = HotKeyState.shared
-        store.apply(.beginSession(.option))
-        store.apply(.endSession)
+        let store = HotKeyState()
+        for edit in [HotKeyStateEdit.beginSession(.option), .endSession] {
+            _ = store.decide { _ in HotKeyDecision(swallow: true, action: nil, edit: edit) }
+        }
 
         let snapshot = store.current
         XCTAssertFalse(snapshot.isActive)

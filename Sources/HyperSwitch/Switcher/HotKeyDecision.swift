@@ -153,7 +153,7 @@ nonisolated enum HotKeyPolicy {
 
         case .keyDown:
             if state.isCalibrating {
-                return calibrationKey(keyCode: keyCode, flags: flags,
+                return calibrationKey(keyCode: keyCode, flags: flags, isRepeat: isRepeat,
                                       timestamp: timestamp, state: state)
             }
             return state.isActive
@@ -328,14 +328,18 @@ nonisolated enum HotKeyPolicy {
 
     // MARK: - Delay calibration
 
+    /// An auto-repeated Tab is swallowed without restarting the measurement: the sample is
+    /// how long the modifier stays down after the press, not after the last repeat.
     private static func calibrationKey(keyCode: CGKeyCode,
                                        flags: CGEventFlags,
+                                       isRepeat: Bool,
                                        timestamp: UInt64,
                                        state: HotKeySnapshot) -> HotKeyDecision {
         guard keyCode == KeyCodes.tab,
               state.windowSwitcherModifier.isSatisfied(by: flags)
         else { return .pass }
-        return HotKeyDecision(swallow: true, action: .calibrationTrigger(timestamp: timestamp))
+        return HotKeyDecision(swallow: true,
+                              action: isRepeat ? nil : .calibrationTrigger(timestamp: timestamp))
     }
 
     private static func calibrationFlags(flags: CGEventFlags,
@@ -354,27 +358,56 @@ nonisolated enum HotKeyPolicy {
 /// The one copy of ``HotKeySnapshot`` the tap thread reads and the main actor writes.
 ///
 /// A lock rather than an actor: the reader is a `CGEventTap` callback with a one-second
-/// budget and no way to `await` anything. The critical sections are a struct copy either
-/// way, which is a few dozen bytes.
+/// budget and no way to `await` anything. The critical sections are a struct copy and the
+/// policy's handful of comparisons.
+///
+/// **The tap is ahead of the main actor, never behind it.** It has already applied the
+/// session-level consequence of every keystroke it has seen, while the main actor is still
+/// working through the actions those keystrokes produced. So the main actor's view of the
+/// session is authoritative only once it has performed all of them; before that it describes
+/// a session the user has already left. With ⌘Tab pressed twice in quick succession, the
+/// first commit's "no session" would otherwise land on top of the second session, and that
+/// session's release would pass through with nothing to end it.
 nonisolated final class HotKeyState: @unchecked Sendable {
+    typealias Session = (isActive: Bool, modifier: ModifierCombo, isLatched: Bool)
+
     static let shared = HotKeyState()
 
     private let lock = NSLock()
     private var snapshot = HotKeySnapshot()
+    /// Actions the tap has decided and the main actor has not finished performing.
+    private var unperformedActions = 0
 
-    private init() {}
+    init() {}
 
     var current: HotKeySnapshot {
-        lock.lock()
-        defer { lock.unlock() }
-        return snapshot
+        lock.withLock { snapshot }
     }
 
-    /// Applies the tap thread's own optimistic edit. See ``HotKeyStateEdit``.
-    func apply(_ edit: HotKeyStateEdit) {
-        guard edit != .none else { return }
-        lock.lock()
-        defer { lock.unlock() }
+    /// Decides one event against the current snapshot and applies the decision's own edit,
+    /// as a single step: a publish landing between the two would have the edit applied to a
+    /// state the decision was not made from.
+    ///
+    /// Every action returned must reach ``finishedPerforming(session:)`` exactly once.
+    func decide(_ policy: (HotKeySnapshot) -> HotKeyDecision) -> HotKeyDecision {
+        lock.withLock {
+            let decision = policy(snapshot)
+            apply(decision.edit)
+            if decision.action != nil { unperformedActions += 1 }
+            return decision
+        }
+    }
+
+    /// The main actor has performed one action, and this is the session it left behind.
+    func finishedPerforming(session: Session) {
+        lock.withLock {
+            precondition(unperformedActions > 0, "an action was performed that no tap decided")
+            unperformedActions -= 1
+            adopt(session)
+        }
+    }
+
+    private func apply(_ edit: HotKeyStateEdit) {
         switch edit {
         case .none:
             break
@@ -393,27 +426,31 @@ nonisolated final class HotKeyState: @unchecked Sendable {
         }
     }
 
-    /// The main actor's authoritative write. Called after anything that could change what
-    /// the tap decides with.
-    func publish(session: (isActive: Bool, modifier: ModifierCombo, isLatched: Bool)? = nil,
+    private func adopt(_ session: Session) {
+        // Dropped rather than kept for later: the last outstanding action reports the
+        // session again when it finishes.
+        guard unperformedActions == 0 else { return }
+        snapshot.isActive = session.isActive
+        snapshot.activeModifier = session.modifier
+        snapshot.isLatched = session.isLatched
+        // Stamped only on the transition into a session, so the ceiling keeps measuring
+        // from when it opened. Re-stamping on every publish would let a session that
+        // simply receives keystrokes renew its own backstop indefinitely — which is
+        // precisely the failure it exists to catch.
+        if !session.isActive {
+            snapshot.sessionOpenedAt = nil
+        } else if snapshot.sessionOpenedAt == nil {
+            snapshot.sessionOpenedAt = ProcessInfo.processInfo.systemUptime
+        }
+    }
+
+    /// Changes that did not come from a keystroke: a click, the watchdog, a setting.
+    func publish(session: Session? = nil,
                  calibration: (isCalibrating: Bool, isMeasuring: Bool)? = nil,
                  preferences: HotKeyPreferenceSnapshot? = nil) {
         lock.lock()
         defer { lock.unlock() }
-        if let session {
-            snapshot.isActive = session.isActive
-            snapshot.activeModifier = session.modifier
-            snapshot.isLatched = session.isLatched
-            // Stamped only on the transition into a session, so the ceiling keeps measuring
-            // from when it opened. Re-stamping on every publish would let a session that
-            // simply receives keystrokes renew its own backstop indefinitely — which is
-            // precisely the failure it exists to catch.
-            if !session.isActive {
-                snapshot.sessionOpenedAt = nil
-            } else if snapshot.sessionOpenedAt == nil {
-                snapshot.sessionOpenedAt = ProcessInfo.processInfo.systemUptime
-            }
-        }
+        if let session { adopt(session) }
         if let calibration {
             snapshot.isCalibrating = calibration.isCalibrating
             snapshot.isMeasuring = calibration.isMeasuring

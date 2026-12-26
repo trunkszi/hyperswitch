@@ -1420,17 +1420,6 @@
         }
       }
     },
-    "The application row appears at once. Only the window previews wait, so a quick ⌘Tab stays quick.": {
-      "extractionState": "manual",
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "应用行会立即出现，等待的只是窗口预览，所以快速按 ⌘Tab 依然很快。"
-          }
-        }
-      }
-    },
     "The second Q must target the same app within 0.9 seconds. Moving the selection cancels the confirmation.": {
       "extractionState": "manual",
       "localizations": {

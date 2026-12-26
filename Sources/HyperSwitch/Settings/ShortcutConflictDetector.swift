@@ -106,9 +106,7 @@ enum SystemShortcutReader {
             let identifier = Int32(raw)
             guard identifier != 1, identifier != 2,
                   SystemHotKeys.isEnabled(identifier),
-                  let binding = SystemHotKeys.rawBinding(for: identifier),
-                  // 0xFFFF is the table's "no key"; an identifier can be enabled and unbound.
-                  binding.key != 0xFFFF
+                  let binding = SystemHotKeys.rawBinding(for: identifier)
             else { return nil }
             var modifiers = modifierCombo(carbonFlags: UInt(UInt32(bitPattern: binding.carbonModifiers)))
             // The arrows and the F keys carry the fn bit as part of what they *are* — ⌃←

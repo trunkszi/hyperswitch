@@ -9,7 +9,7 @@ import SwiftUI
 /// statistics server — so shipping them as switches would mean shipping three controls
 /// that do nothing. They are replaced by the two things this build genuinely needs a home
 /// for: the interface language, and the state of the two permissions without which the
-/// app cannot work. PLAN §4.4 records the deviation.
+/// app cannot work.
 struct AboutPane: View {
     @State private var preferences = Preferences.shared
     @State private var permissions = Permissions.shared

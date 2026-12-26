@@ -83,96 +83,14 @@ final class SwitcherController {
     private var loadTask: Task<Void, Never>?
     private var thumbnailTask: Task<Void, Never>?
     private var autoActivateTask: Task<Void, Never>?
-    private var hoverTask: Task<Void, Never>?
     private var hintTask: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
     private var searchApplyTask: Task<Void, Never>?
     private var quitConfirmationTask: Task<Void, Never>?
 
-    /// The raise a commit dispatched, held only so the *next* commit can cancel it.
-    ///
-    /// A finished raise is not a finished operation. `AXCore.raise` hunts for the window
-    /// for up to 12 × 60 ms and then `confirmFrontmost` re-asserts `kAXFrontmost` over
-    /// three rounds of ~320 ms, so it keeps writing to the front-most attribute for
-    /// roughly 1.6 s after it was asked to. Switch twice inside that window and the first
-    /// raise pulls its own target back over the second one's — measured as "the app I just
-    /// picked loses focus a second later". Cancelling collapses the old one's sleeps and
-    /// the token check in ``raise(_:token:)`` stops its fallback firing after the fact.
-    private var raiseTask: Task<Void, Never>?
-
-    /// Ends a session whose modifier was released without us being told.
-    ///
-    /// Reported by a user and reproduced: swipe up with three fingers while a session is
-    /// running and Mission Control takes over event routing, so the `flagsChanged` that
-    /// would have ended the session never arrives. `isActive` then stays true forever —
-    /// and because `HotKeyMonitor` swallows *every* key while a session is active, the
-    /// keyboard goes completely dead, with no visible panel to explain why. The same hole
-    /// is reachable any way the event stream can be interrupted: a Space switch, the
-    /// screen locking, secure input starting.
-    ///
-    /// So the end of a session cannot depend on receiving an event. This polls the actual
-    /// hardware modifier state, which `NSEvent.modifierFlags` reports whether or not any
-    /// event reached us.
-    private var watchdog: Timer?
-
-    /// Consecutive polls that found the modifier released. See ``checkStillHeld()``.
-    private var modifierMisses = 0
-
-    /// Where the pointer was when the keyboard last took over.
-    ///
-    /// Paired with ``SwitcherModel/ignoresPointer``: hovers are ignored until the pointer is
-    /// found somewhere other than here, which is what distinguishes a person moving the
-    /// mouse from the panel re-fitting itself underneath a stationary one.
-    private var pointerAnchor: CGPoint?
-
-    /// How far the pointer must travel to start counting again.
-    ///
-    /// The same 6 pt as `HoverIntentTracker.stableRadius`, and for the same reason: below
-    /// that, a reading is hand tremor or the pointer being nudged by the cursor's own
-    /// hot-spot, not an intention to look at something.
-    private static let pointerWakeDistance: CGFloat = 6
-
-    /// How long after `begin` the modifier poll is not consulted at all.
-    ///
-    /// The watchdog and `handleTrigger` do not share a source of truth: the trigger
-    /// matches the flags carried *on the event*, the watchdog reads the real HID state.
-    /// A hotkey synthesised by a remapper (Karabiner-Elements, Keyboard Maestro,
-    /// BetterTouchTool) carries modifier flags on an event whose modifier was never
-    /// physically pressed, so the two disagree from the first poll onwards and the
-    /// session was cancelled ~120 ms in — the hotkey simply did nothing. A modifier a
-    /// human is actually holding is still held 250 ms later, so nothing real is lost.
-    private static let watchdogGracePeriod: TimeInterval = 0.25
-
-    /// When `begin` ran. Consulted by the grace period above and by the absolute ceiling
-    /// below, and by nothing else.
-    private var sessionStarted: Date?
-
-    /// When the user last did anything. A second field rather than a rolling
-    /// `sessionStarted`, because the two answer different questions and merging them
-    /// breaks the other one: `watchdogGracePeriod`'s contract is "250 ms from `begin`", so
-    /// renewing that timestamp on every pointer move would hold the modifier poll off for
-    /// the whole of a mouse browse — and that poll is the only thing that ends a session
-    /// whose release event never arrived.
-    private var lastInteraction: Date?
-
-    /// A backstop for the case where even the modifier state lies — a stuck physical key,
-    /// or a session begun by a synthetic event that never had a modifier to release.
-    ///
-    /// Measured from the last input rather than from `begin`. What both of those cases
-    /// have in common is that *nothing arrives at all*, and a wall clock started at
-    /// `begin` cannot tell them apart from someone actually reading the panel: the
-    /// full-size preview delay alone goes up to 5 s, so three or four hovered cards used
-    /// to cross this line. The session was then cancelled under the user's fingers — the
-    /// panel faded out unprompted and the release that was meant to commit switched
-    /// nothing, because `HotKeyMonitor` found `isActive` already false.
-    private static let maximumIdleLifetime: TimeInterval = 20
-    private static let maximumLatchedIdleLifetime: TimeInterval = 60
-
-    /// And a ceiling that no amount of input can renew, because hover renews on every
-    /// pointer twitch and a stuck physical modifier leaves the panel sitting under the
-    /// pointer. Without it, making the limit idle-based would delete the backstop rather
-    /// than narrow it.
-    private static let maximumSessionLifetime: TimeInterval = 300
+    private let committer = WindowCommitter()
+    private let watchdog = SessionWatchdog()
+    private lazy var hover = HoverPreview(model: model)
 
     private var spaceObserver: (any NSObjectProtocol)?
 
@@ -212,13 +130,6 @@ final class SwitcherController {
         }
     }
 
-    var panelWindowNumber: Int? { panel.windowNumber }
-
-    /// Whether the panel is on screen and, if so, whether it is swallowing clicks.
-    var panelState: (onScreen: Bool, clickThrough: Bool, alpha: Double) {
-        (panel.isVisible, panel.isClickThrough, panel.alpha)
-    }
-
     var isLatched: Bool { interaction.isLatched }
     var isSearching: Bool { interaction.isSearching }
 
@@ -233,6 +144,7 @@ final class SwitcherController {
         if isActive { endSession(animation: .none) }
 
         session &+= 1
+        committer.sessionDidBegin()
         let token = session
         isActive = true
         activeModifier = modifier
@@ -269,8 +181,10 @@ final class SwitcherController {
         }
 
         scheduleShow(mode: mode, token: token)
-        scheduleAutoActivate(mode: mode, token: token)
-        watchHover(token: token)
+        scheduleAutoActivate()
+        hover.begin(on: screen,
+                    onInteraction: { [self] in noteInteraction() },
+                    onResize: { [self] in relayout() })
         startWatchdog()
         publishHotKeyState()
 
@@ -378,7 +292,7 @@ final class SwitcherController {
             ? SwitcherSearch.filter(candidates, query: interaction.query)
             : windows
         model.windows = visible
-        model.selectedWindow = wrapped(pendingOffset, count: visible.count)
+        model.selectedWindow = wrappedIndex(pendingOffset, count: visible.count)
         windowsLoaded = true
         refreshDerivedContent()
 
@@ -497,168 +411,20 @@ final class SwitcherController {
 
     // MARK: - Watchdog
 
-    /// Polls the real modifier state for as long as a session is open.
-    ///
-    /// 120 ms, and cheap enough to be irrelevant — it only runs while a switcher session is
-    /// actually open, which is a few hundred milliseconds at a time. An orphaned session
-    /// therefore ends within roughly half a second: the 250 ms grace period, then the two
-    /// consecutive misses `checkStillHeld` insists on. Still well before a person can type
-    /// a second character into the void, which is the bar this has to clear.
     private func startWatchdog() {
-        sessionStarted = Date()
-        lastInteraction = sessionStarted
-        modifierMisses = 0
-        watchdog?.invalidate()
-
-        // Built by hand rather than with `Timer.scheduledTimer`, which installs only into
-        // `.default`. The event tap runs in `.commonModes` and goes on swallowing every
-        // key inside a nested run loop, so with the watchdog in `.default` alone it stalls
-        // for exactly as long as a status-bar menu is tracked (NSEventTrackingRunLoopMode)
-        // or an alert is up (NSModalPanelRunLoopMode) — the two places a wedged session is
-        // most likely to be hiding, and the two where the keyboard being dead is least
-        // explicable. It recovers when the nested loop exits, but "recovers eventually" is
-        // not what a watchdog is for. `.common` covers all three modes, and the two
-        // lifetime backstops ride the same timer.
-        let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.checkStillHeld() }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        watchdog = timer
+        watchdog.start(
+            observe: { [self] in
+                hover.releasePointerIfMoved()
+                return .init(isLatched: isLatched, modifier: activeModifier,
+                             isPanelVisible: panel.isVisible)
+            },
+            // Cancel rather than commit: whatever swallowed the release may have swallowed
+            // keystrokes too, so the selection is not reliably the one the user last chose.
+            onEnd: { [self] in cancel() }
+        )
     }
 
-    private func checkStillHeld() {
-        guard isActive else {
-            watchdog?.invalidate()
-            watchdog = nil
-            return
-        }
-
-        releasePointerSuppressionIfMoved()
-
-        let idleLimit = interaction.isLatched
-            ? Self.maximumLatchedIdleLifetime
-            : Self.maximumIdleLifetime
-        if let last = lastInteraction,
-           Date().timeIntervalSince(last) > idleLimit {
-            Log.switcher.error("session idle past its maximum lifetime; cancelling")
-            cancel()
-            return
-        }
-
-        if let started = sessionStarted,
-           Date().timeIntervalSince(started) > Self.maximumSessionLifetime {
-            Log.switcher.error("session exceeded its absolute lifetime; cancelling")
-            cancel()
-            return
-        }
-
-        // Mission Control, entered while the modifier is *still held*. The modifier poll
-        // below cannot see this one — nothing has been released — but the panel sits at
-        // `.popUpMenu` level, above Mission Control's own overlay, and takes the clicks
-        // aimed at the windows it is showing.
-        if panel.isVisible, Self.missionControlIsUp() {
-            Log.switcher.debug("Mission Control appeared over the panel; cancelling")
-            cancel()
-            return
-        }
-
-        // An empty combo means the session was opened without a modifier to hold; there is
-        // nothing whose release could end it, so the poll below has nothing to say.
-        guard !interaction.isLatched, !activeModifier.isEmpty else { return }
-
-        // The poll and the trigger read different things — real HID state here, the flags
-        // carried on the event there — so a remapper-synthesised hotkey looks "already
-        // released" from the very first sample and the session killed itself before the
-        // panel could appear. See `watchdogGracePeriod`.
-        if let started = sessionStarted,
-           Date().timeIntervalSince(started) < Self.watchdogGracePeriod { return }
-
-        // NSEvent.modifierFlags reads the current hardware state rather than the last
-        // event we were handed, which is the entire point: the event may never arrive.
-        // The two flag types share raw values for every mask used here.
-        let current = CGEventFlags(rawValue: UInt64(NSEvent.modifierFlags.rawValue))
-        if activeModifier.isSatisfied(by: current) {
-            modifierMisses = 0
-            return
-        }
-
-        // Two consecutive misses, not one — the same rule as HyperDock's presence
-        // watchdog. This sample is taken asynchronously from the WindowServer and a single
-        // one of them reading empty is not evidence the user let go; a genuine release
-        // stays released, so the cost is one extra 120 ms tick and the benefit is that a
-        // transient blip cannot tear down a live session under the user's fingers.
-        modifierMisses += 1
-        guard modifierMisses >= 2 else { return }
-
-        // Reached only when the release event went missing. Cancel rather than commit:
-        // whatever swallowed the release may have swallowed keystrokes too, so the
-        // selection on screen is not reliably the one the user last chose.
-        Log.switcher.debug("modifier released without an event; cancelling the session")
-        cancel()
-    }
-
-    /// Lets the pointer start counting again, once it has actually gone somewhere.
-    ///
-    /// Polled rather than driven by an event because the question is "has the mouse moved?",
-    /// and the events that would answer it are exactly the ones that cannot be trusted here
-    /// — `onHover` fires from our own relayout. `NSEvent.mouseLocation` reads the real
-    /// position, and 120 ms is far below the point at which a person notices that their
-    /// pointer has taken effect.
-    private func releasePointerSuppressionIfMoved() {
-        guard model.ignoresPointer, let anchor = pointerAnchor else { return }
-        guard PointerSuppression.shouldRelease(anchor: anchor,
-                                               current: NSEvent.mouseLocation,
-                                               beyond: Self.pointerWakeDistance)
-        else { return }
-        model.ignoresPointer = false
-        pointerAnchor = nil
-    }
-
-    /// Records that a person is still driving this session, renewing the idle backstop.
-    ///
-    /// Every real input funnels through here rather than touching `sessionStarted`, which
-    /// has to keep meaning "since `begin`" for the watchdog's grace period.
-    private func noteInteraction() {
-        lastInteraction = Date()
-    }
-
-    /// True while Mission Control (or Application Windows / Spaces) owns the screen.
-    ///
-    /// There is no notification for this and the frontmost application does not change —
-    /// measured, it stayed `Finder` throughout. What does change is the Dock's own window
-    /// list, since the Dock is what draws the overlay:
-    ///
-    ///     baseline           Dock owns only its wallpaper window (layer -2147483624)
-    ///     Mission Control    …plus a full-screen window at **layer 18**, and two at 20
-    ///
-    /// Layer 18 is the discriminator. The Dock's ordinary strip is layer 20 and its
-    /// `CGWindow` bounds are the whole display rather than the strip, so layer 20 alone
-    /// cannot tell the two apart on a Mac whose Dock is not hidden.
-    ///
-    /// `CGWindowListCopyWindowInfo` costs ~4 ms and this only runs while a session is
-    /// open, which is a few hundred milliseconds at a time.
-    nonisolated static func missionControlIsUp() -> Bool {
-        // `.optionOnScreenOnly` alone. Adding `.excludeDesktopElements` — which looks
-        // harmless — filters the layer-18 overlay right back out again, and the check
-        // silently never fires. Verified both ways.
-        guard let raw = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]]
-        else { return false }
-
-        let screen = CGDisplayBounds(CGMainDisplayID())
-        let area = screen.width * screen.height
-        guard area > 0 else { return false }
-
-        for entry in raw {
-            guard (entry[kCGWindowOwnerName as String] as? String) == "Dock",
-                  (entry[kCGWindowLayer as String] as? Int) == 18,
-                  let bounds = entry[kCGWindowBounds as String] as? [String: CGFloat]
-            else { continue }
-            let coverage = (bounds["Width"] ?? 0) * (bounds["Height"] ?? 0) / area
-            if coverage > 0.9 { return true }
-        }
-        return false
-    }
+    private func noteInteraction() { watchdog.noteInteraction() }
 
     private func present() {
         guard let screen = currentScreen else { return }
@@ -683,7 +449,7 @@ final class SwitcherController {
     /// full opacity, and nothing left in the system would ever take it down again.
     /// Coalesced to one per run-loop turn.
     ///
-    /// A single `step` asks for three: `clearHoverState` drops the preview, then
+    /// A single `step` asks for three: `keyboardTookOver` drops the preview, then
     /// `selectionDidChange` moves the highlight, then the window list lands in `adopt`.
     /// Each one used to run a full synchronous `layoutSubtreeIfNeeded` + `fittingSize`
     /// through `SwitcherPanel.show`, so holding Tab down paid for the panel's entire layout
@@ -770,7 +536,7 @@ final class SwitcherController {
     func toggleLatch() -> Bool {
         guard isActive else { return false }
         noteInteraction()
-        clearHoverState()
+        hover.keyboardTookOver()
         clearQuitConfirmation()
 
         let latched = interaction.toggleLatch(allowed: model.appearance.latchedModeEnabled)
@@ -823,7 +589,7 @@ final class SwitcherController {
         ) else { return false }
 
         noteInteraction()
-        clearHoverState()
+        hover.keyboardTookOver()
         clearQuitConfirmation()
         projectInteractionState()
         prepareSearchSourceIfNeeded()
@@ -975,6 +741,7 @@ final class SwitcherController {
     }
 
     private func selectionDidChange() {
+        scheduleAutoActivate()
         let clearedStatus = clearQuitConfirmation()
         refreshDerivedContent()
         if hasPresented {
@@ -1001,7 +768,7 @@ final class SwitcherController {
 
         // The pointer and the keyboard must not disagree about what is selected, and the
         // keyboard is what just spoke.
-        clearHoverState()
+        hover.keyboardTookOver()
 
         if model.mode == .appSwitcher, model.focusRow == .apps {
             clearQuitConfirmation()
@@ -1011,6 +778,7 @@ final class SwitcherController {
             // itself when they land, not now — resizing twice per keypress reads as a
             // stutter.
             loadWindowsForSelectedApp(token: session)
+            scheduleAutoActivate()
             return
         }
 
@@ -1032,7 +800,7 @@ final class SwitcherController {
             return
         }
         noteInteraction()
-        clearHoverState()
+        hover.keyboardTookOver()
         // No clamping afterwards: `SwitcherModel.moveRow` refuses to land on an empty row
         // and seeds the index itself when it does move.
         model.moveRow(delta)
@@ -1062,217 +830,12 @@ final class SwitcherController {
         commit()
     }
 
-    private func clearHoverState() {
-        hoverTask?.cancel()
-        // Every caller is a keyboard move, and clearing the preview is about to re-fit the
-        // panel — which slides the cards out from under a pointer that has not moved. Until
-        // it does move, its hovers are an artefact of our own relayout and must not start
-        // another capture. See `SwitcherModel.ignoresPointer`.
-        model.ignoresPointer = true
-        pointerAnchor = NSEvent.mouseLocation
-        model.hoveredWindow = nil
-        // Dropped ahead of the early return, and unconditionally: this is the megabyte-
-        // sized capture, and the keyboard having taken over means nothing will draw it
-        // again no matter what `fullSizeWindow` currently says.
-        model.fullSizeImage = nil
-        guard model.fullSizeWindow != nil else { return }
-        model.fullSizeWindow = nil
-        relayout()
-    }
-
-    // MARK: - Hotkey actions
-
-    /// Performs what the tap thread decided a keystroke means.
-    ///
-    /// The split is the point: deciding happens inside the tap's one-second budget on a
-    /// thread nothing else can stall, and *doing* happens here, whenever the main actor gets
-    /// round to it. Everything below is therefore written to tolerate arriving late — the
-    /// session it was meant for may already have ended by the time it runs.
-    func perform(_ action: HotKeyAction) {
-        switch action {
-        case .begin(let mode, let modifier, let backwards):
-            begin(mode: mode, modifier: modifier, backwards: backwards)
-
-        case .sessionKey(let keyCode, let flags, let text, let isRepeat):
-            handleSessionKey(keyCode, flags: flags, text: text, isRepeat: isRepeat)
-
-        case .commitAndClearModifier(let modifier):
-            commit()
-            clearModifierState(forFrontmostApplication: modifier)
-
-        case .clearModifier(let modifier):
-            clearModifierState(forFrontmostApplication: modifier)
-
-        case .cancel:
-            if isActive { cancel() }
-
-        case .calibrationTrigger(let timestamp):
-            SwitcherDelayCalibrationSession.shared.registerTrigger(timestamp: timestamp)
-
-        case .calibrationRelease(let timestamp, let modifier):
-            SwitcherDelayCalibrationSession.shared.registerRelease(timestamp: timestamp)
-            clearModifierState(forFrontmostApplication: modifier)
-        }
-
-        // The authoritative correction to whatever the tap thread assumed. `toggleLatch`,
-        // a search that opened, a `cancel` the watchdog got to first — none of those are
-        // visible to the callback until this runs.
-        publishHotKeyState()
-    }
-
-    /// Mirrors the session state the tap thread decides with.
-    ///
-    /// Called from `begin`, from `endSession` and after every performed action, which
-    /// between them cover every way these three values can change.
-    func publishHotKeyState() {
-        HotKeyState.shared.publish(
-            session: (isActive: isActive,
-                      modifier: activeModifier,
-                      isLatched: interaction.isLatched)
-        )
-    }
-
-    /// What a key means while the panel is up.
-    ///
-    /// The two cases that decide *whether* to swallow — a modifier that went missing, and
-    /// ⌘Tab arriving during someone else's session — are settled on the tap thread, because
-    /// they change what the frontmost application receives and so cannot wait. What is left
-    /// is the meaning, and that only ever affects our own panel.
-    private func handleSessionKey(_ keyCode: CGKeyCode,
-                                  flags: CGEventFlags,
-                                  text: String,
-                                  isRepeat: Bool) {
-        // The session can have ended between the decision and this call — the watchdog
-        // cancels, a Space change cancels, a commit may already have run. Acting anyway
-        // would step a selection in a panel that is fading out.
-        guard isActive else { return }
-
-        // The key bound to the current-app switcher is the one the user *taps to cycle*, so
-        // it can never also be the key that destroys what is highlighted. W and Q are both
-        // offered by that picker, and as plain cases they won the match: cycling with W
-        // closed each window in turn, cycling with Q terminated the application.
-        //
-        // Only these two yield. Escape and Return stay unconditional — losing the cancel key
-        // in every session, including ⌥Tab and ⌘Tab ones, is a worse failure than losing
-        // "close window" on one unusual binding.
-        let cycleKey = Preferences.shared.currentAppSwitcherKeyCode
-
-        // Ahead of every branch below, so that what a key *does* when held is decided in
-        // one place rather than case by case. See ``SessionKeyRepeat``.
-        if isRepeat,
-           !SessionKeyRepeat.honours(keyCode: keyCode, cycleKey: cycleKey,
-                                     isSearching: isSearching) {
-            return
-        }
-
-        if keyCode == KeyCodes.space, !isSearching {
-            toggleLatch()
-            return
-        }
-
-        if isLatched {
-            if keyCode == KeyCodes.delete, isSearching {
-                deleteSearchCharacter()
-                return
-            }
-            if keyCode == KeyCodes.slash, !isSearching, beginSearch(explicit: true) {
-                return
-            }
-            if !text.isEmpty, handleSearchText(text) {
-                return
-            }
-        }
-
-        switch keyCode {
-        case KeyCodes.tab:
-            // Shift always reverses *within* a session, independent of
-            // shiftCyclesBackwards: that preference governs how the session opens, and
-            // ⇧Tab is the universal "go back" once it is open.
-            step(flags.contains(.maskShift) ? -1 : 1)
-        case KeyCodes.leftArrow:
-            step(-1)
-        case KeyCodes.rightArrow:
-            step(1)
-        case KeyCodes.upArrow:
-            moveRow(-1)
-        case KeyCodes.downArrow:
-            moveRow(1)
-        case KeyCodes.escape:
-            handleEscape()
-        case KeyCodes.returnKey:
-            commit()
-        case KeyCodes.w where Int(keyCode) != cycleKey:
-            closeSelected()
-        case KeyCodes.q where Int(keyCode) != cycleKey:
-            quitSelected()
-        default:
-            // The current-app key advances the selection too, so holding ⌥ and tapping `§`
-            // repeatedly walks the application's windows the way ⌥Tab walks all of them.
-            // It is configurable, so it cannot be a literal case above — and when it *is*
-            // W or Q the two cases above decline, leaving the step to this arm.
-            //
-            // Shift reverses it for the same reason it reverses Tab: inside a session ⇧ is
-            // the universal "go back". This arm used to step forwards unconditionally, so
-            // ⌥⇧` walked the same way as ⌥` — and with no shifted key that steps, a
-            // current-app session could only ever go round one way.
-            if Int(keyCode) == cycleKey {
-                step(flags.contains(.maskShift) ? -1 : 1)
-            }
-        }
-    }
-
-    /// Tells the front application that no modifier is held any more.
-    ///
-    /// The problem it solves: the modifier goes down *before* the trigger key, so at that
-    /// instant there is no session and the press passes through. Swallowing only the release
-    /// therefore leaves everything downstream holding a key-down that never gets its key-up.
-    /// Anything translating host `flagsChanged` into state of its own — Parallels, Windows
-    /// App, Citrix and the rest turn them into guest scancodes — goes on believing ⌥ is
-    /// held, and every later keystroke reaches the guest modified until the user presses and
-    /// releases the key by hand.
-    ///
-    /// But simply passing the real release through is not the fix. The Tab in between was
-    /// swallowed, so what the world then sees is a bare modifier tapped and released with
-    /// nothing between — which is precisely the gesture that opens the menu bar in a Windows
-    /// guest, in Qt and Java Swing, and under Wine. That trades a stuck modifier for a menu
-    /// bar appearing out of nowhere.
-    ///
-    /// Posting to the pid gets the state correction without the system-wide gesture:
-    /// `postToPid` bypasses session-level taps, so no other process — and not our own tap —
-    /// ever sees it.
-    private func clearModifierState(forFrontmostApplication modifier: ModifierCombo) {
-        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
-              let source = CGEventSource(stateID: .hidSystemState),
-              let event = CGEvent(keyboardEventSource: source,
-                                  virtualKey: Self.modifierKeyCode(for: modifier),
-                                  keyDown: false)
-        else { return }
-        event.type = .flagsChanged
-        event.flags = []
-        event.postToPid(pid)
-    }
-
-    /// The physical key a combo's release should be attributed to.
-    ///
-    /// A `flagsChanged` carries a key code, and an application that maps host modifiers to
-    /// guest scancodes reads it. Reporting the left-hand key of whichever modifier opened
-    /// the session is right in every case that matters; a combo of several is vanishingly
-    /// rare here because the pickers offer one at a time.
-    private nonisolated static func modifierKeyCode(for modifier: ModifierCombo) -> CGKeyCode {
-        if modifier.contains(.option) { return 58 }     // kVK_Option
-        if modifier.contains(.control) { return 59 }    // kVK_Control
-        if modifier.contains(.command) { return 55 }    // kVK_Command
-        if modifier.contains(.shift) { return 56 }      // kVK_Shift
-        return 63                                       // kVK_Function
-    }
-
     // MARK: - Commit
 
     func commit() {
         guard isActive else { return }
 
-        // Read the target before ending the session: `endSession` bumps the token and the
-        // model keeps its contents only until the next `begin`.
+        // Read before ending the session, which clears everything this is built from.
         let onApplicationRow = model.mode == .appSwitcher
             && model.focusRow == .apps
             && !interaction.isSearching
@@ -1280,200 +843,21 @@ final class SwitcherController {
         let window = model.selectedWindowInfo
         let openDefaultWindow = Preferences.shared.openDefaultWindow
 
-        // Captured before `endSession` clears them.
-        let unresolved = !windowsLoaded && !onApplicationRow
-        let query = pendingQuery
-        let pid = pendingPID
-        let offset = pendingOffset
+        let target: SwitchTarget?
+        if onApplicationRow {
+            target = app.map { .application($0, highlighted: window,
+                                            openDefaultWindow: openDefaultWindow) }
+        } else if !windowsLoaded, let pendingQuery {
+            // Released before the list arrived. The selection is known — so many steps from
+            // the front — so it is resolved after the session rather than dropped.
+            target = .offset(pendingOffset, pid: pendingPID, query: pendingQuery)
+        } else {
+            target = window.map { .window($0) }
+        }
 
         endSession(animation: Preferences.shared.hideAnimation)
 
-        // Retire the previous commit's raise before starting this one. Not merely
-        // redundant work: it keeps re-asserting `kAXFrontmost` for its own target for
-        // roughly 1.6 s after it was dispatched, so two switches in quick succession ended
-        // with the *first* application back in front of the second. See `raiseTask`.
-        raiseTask?.cancel()
-
-        // `endSession` has already bumped the counter, so this token names the gap after
-        // this session; the next `begin` invalidates it and every continuation below.
-        let token = session
-
-        if onApplicationRow {
-            guard let app else { return }
-            commitApplication(app, window: window,
-                              openDefaultWindow: openDefaultWindow, token: token)
-            return
-        }
-
-        // Released before the list arrived. The selection the user asked for is known —
-        // it is `offset` steps from the front — so finish the query and act on it rather
-        // than silently doing nothing, which is what "quick switch does not switch" was.
-        if unresolved, let query {
-            raiseTask = Task { [weak self] in
-                // The branch is on *which pid to ask about*, not on the mode. `.appSwitcher`
-                // gets here with the selected application's pid, and a mode test sent it
-                // down the `allWindows` path instead — resolving the offset against every
-                // window on the system rather than against the one row the user was
-                // looking at. A nil pid means "every window on the system"; only
-                // `.allWindows` may leave it nil, and the other two modes clear
-                // `pendingQuery` outright when they have no pid to ask about, so this
-                // branch is never entered with a query they produced.
-                //
-                // Written out rather than folded into `pid.map { await … }`: `map` takes a
-                // synchronous closure, so an `await` inside it does not type-check.
-                let windows: [WindowInfo]
-                if let pid {
-                    windows = await WindowIndex.shared.windows(forPID: pid, query)
-                } else {
-                    windows = await WindowIndex.shared.allWindows(query)
-                }
-                guard let self, !Task.isCancelled, self.session == token, !windows.isEmpty
-                else { return }
-                let target = windows[self.wrapped(offset, count: windows.count)]
-                await self.raise(target, token: token)
-            }
-            return
-        }
-
-        guard let window else { return }
-        raiseTask = Task { await raise(window, token: token) }
-    }
-
-    /// Commits a choice made on the ⌘Tab application row.
-    ///
-    /// **Raising one of the application's windows, not merely activating the application.**
-    /// The two are not interchangeable, and the difference is a Space:
-    /// `WindowActions.activate` ends at `AXCore.activate`, which sets `kAXFrontmost` and
-    /// waits to see whether the front changed. That is all it does — it has no notion of
-    /// Spaces. So for an application whose windows are *all* on another desktop, setting
-    /// the attribute moves nothing, the display stays where it is, and ~960 ms later the
-    /// log records `activate: pid … stayed behind …` while the user, who let go of ⌘ over
-    /// the right icon, watches nothing happen.
-    ///
-    /// Measured on the report that prompted this: WeChat owned thirteen windows, the one
-    /// on screen was on Space 3, the user was on Space 4, and ⌘Tab to it did nothing every
-    /// time. It also explains why the bug looked intermittent — with a window on the
-    /// current Space, `kAXFrontmost` is enough and the switch works.
-    ///
-    /// `AXCore.raise` is the path that already handles this: it re-asserts `kAXFrontmost`
-    /// to move the display, then keeps looking for the window across twelve attempts while
-    /// the Space animates, and falls back to activating the application if it never becomes
-    /// reachable. Raising the application's front window is also what the system's own ⌘Tab
-    /// does, so this is closer to the expected behaviour rather than a workaround for it.
-    private func commitApplication(_ app: AppEntry,
-                                   window: WindowInfo?,
-                                   openDefaultWindow: Bool,
-                                   token: Int) {
-        // The window row under the selected icon *is* this application's windows, so
-        // whatever is highlighted there is the one to come forward.
-        //
-        // The pid is checked rather than assumed. Moving along the icon row refills the
-        // window row asynchronously, so a commit that lands mid-refill can still be holding
-        // the *previous* application's selection — raising that would switch to an
-        // application the user had already moved past.
-        if let window, window.pid == app.pid {
-            Log.switcher.debug("""
-                commit app \(app.name, privacy: .public): raising window \(window.id) \
-                on desktop \(window.spaceNumber ?? -1)
-                """)
-            raiseTask = Task { await self.raise(window, token: token) }
-            return
-        }
-
-        // Nothing usable on the row: either it had not arrived yet, or — far more often —
-        // the user's filters removed every window this application owns.
-        //
-        // That second case is the whole bug. `includeOtherSpaces` defaults to **false**, so
-        // an application whose windows all live on another desktop has an empty window row,
-        // and the empty row used to mean "fall back to activating the application" — which
-        // cannot cross Spaces and therefore did nothing at all. Measured on WeChat: one
-        // on-screen window, on Space 3, user on Space 4, ⌘Tab to it a no-op every time.
-        //
-        // Choosing the icon means "switch to this application", and where its windows
-        // happen to be is not part of that sentence. So this query deliberately ignores all
-        // three filters: they exist to decide what the panel *shows*, not what committing
-        // is allowed to reach.
-        raiseTask = Task {
-            let windows = await WindowIndex.shared.windows(forPID: app.pid,
-                                                           Self.unfilteredQuery)
-            guard self.session == token else { return }
-            guard let target = windows.first else {
-                // Genuinely windowless — a menu-bar agent, or an application whose last
-                // window was closed. Activation is the whole of what can be done, and
-                // `openDefaultWindow` decides whether it is also asked for a new one.
-                WindowActions.activate(pid: app.pid, openDefaultWindow: openDefaultWindow)
-                return
-            }
-            Log.switcher.debug("""
-                commit app \(app.name, privacy: .public): row was empty, \
-                raising window \(target.id) on desktop \(target.spaceNumber ?? -1)
-                """)
-            await self.raise(target, token: token)
-        }
-    }
-
-    /// Every window an application owns, wherever it is. See ``commitApplication``.
-    private static let unfilteredQuery = WindowQuery(
-        includeOtherSpaces: true,
-        includeOtherScreens: true,
-        includeMinimized: true,
-        screenFrame: nil
-    )
-
-    /// Brings one window forward, falling back to its application.
-    ///
-    /// AX can refuse for an application that never answers its own accessibility requests.
-    /// Bringing the application forward is a worse answer than raising the exact window,
-    /// but it is a far better one than nothing happening.
-    private func raise(_ window: WindowInfo, token: Int) async {
-        // Before the raise, not as a fallback after it. Accessibility cannot see a window
-        // on a Space that is not showing — `kAXWindowsAttribute` is filtered to the current
-        // one — so a raise attempted from the wrong desktop spends its twelve attempts
-        // asking a question that cannot be answered. Crossing first is what makes the raise
-        // reachable at all; when no crossing is needed this returns immediately.
-        let started = ProcessInfo.processInfo.systemUptime
-        let reached = await SpaceSwitcher.reach(window: window.id, pid: window.pid)
-        guard !Task.isCancelled, session == token else { return }
-        defer {
-            Log.switcher.debug("""
-                switch to window \(window.id) took \
-                \(Int((ProcessInfo.processInfo.systemUptime - started) * 1000)) ms
-                """)
-        }
-        if !reached {
-            Log.switcher.error("""
-                could not reach the desktop holding window \(window.id); \
-                activating pid \(window.pid) instead
-                """)
-            WindowActions.activate(pid: window.pid, openDefaultWindow: false)
-            return
-        }
-
-        // Asked *after* crossing, never before: Accessibility only vends the windows of the
-        // Space currently showing, so an application read from the wrong desktop looks like
-        // it vends nothing and every cross-Space switch would take the fallback.
-        //
-        // An application that still vends nothing from the right desktop is one this raise
-        // cannot touch — twelve attempts at finding a window it does not publish, then a
-        // fallback. Go there directly.
-        guard await AXCore.shared.vendsAnyWindow(pid: window.pid) else {
-            guard !Task.isCancelled, session == token else { return }
-            Log.switcher.debug("""
-                window \(window.id)'s application vends nothing to Accessibility; \
-                activating pid \(window.pid) instead
-                """)
-            WindowActions.activate(pid: window.pid, openDefaultWindow: false)
-            return
-        }
-
-        let raised = await AXCore.shared.raise(window: window.id, pid: window.pid)
-        // A raise takes up to ~1.6 s, which is long enough for the user to have started
-        // and finished another switch. Falling back now would activate the application
-        // they just left, on top of the one they just chose.
-        guard !Task.isCancelled, session == token else { return }
-        guard !raised else { return }
-        Log.switcher.debug("raise failed for window \(window.id); activating pid \(window.pid)")
-        WindowActions.activate(pid: window.pid, openDefaultWindow: false)
+        committer.commit(target)
     }
 
     func cancel() {
@@ -1491,21 +875,15 @@ final class SwitcherController {
         hasPresented = false
         pendingQuery = nil
         pendingPID = nil
-        watchdog?.invalidate(); watchdog = nil
-        modifierMisses = 0
-        sessionStarted = nil
-        lastInteraction = nil
+        watchdog.stop()
         pendingOffset = 0
-        // The anchor belongs to a session that is over; the next one starts listening to
-        // the pointer again from wherever it happens to be.
-        pointerAnchor = nil
+        hover.end()
         stopWatchingOutsideClicks()
 
         showTask?.cancel(); showTask = nil
         loadTask?.cancel(); loadTask = nil
         thumbnailTask?.cancel(); thumbnailTask = nil
         autoActivateTask?.cancel(); autoActivateTask = nil
-        hoverTask?.cancel(); hoverTask = nil
         hintTask?.cancel(); hintTask = nil
         searchTask?.cancel(); searchTask = nil
         searchApplyTask?.cancel(); searchApplyTask = nil
@@ -1524,7 +902,7 @@ final class SwitcherController {
         // already taken the preview off screen, so there is nothing left for it to draw
         // during the fade. Reaching commit with the pointer still resting on a card is the
         // ordinary way of using the mouse, and that path never goes through
-        // `hoverChanged`'s clear branch.
+        // `HoverPreview`'s clear branch.
         model.fullSizeImage = nil
         model.isLatched = false
         model.isSearching = false
@@ -1559,8 +937,9 @@ final class SwitcherController {
     // MARK: - Auto activation
 
     /// Brings the highlighted application forward *without* ending the session, so the user
-    /// can see what they are pointing at while still browsing.
-    private func scheduleAutoActivate(mode: SwitcherMode, token: Int) {
+    /// can see what they are pointing at while still browsing. Restarted by every move, so
+    /// what comes forward is what the user has settled on.
+    private func scheduleAutoActivate() {
         autoActivateTask?.cancel()
 
         // ⌘Tab only, because that is where the setting lives. The App Switcher pane greys
@@ -1568,9 +947,10 @@ final class SwitcherController {
         // and ⌥` as well — so a user who turned previews off still had windows yanked to
         // the front mid-browse, with the one control that would stop it disabled. A
         // setting the user cannot reach must not keep acting.
-        guard mode == .appSwitcher, Preferences.shared.autoActivateEnabled else { return }
+        guard model.mode == .appSwitcher, Preferences.shared.autoActivateEnabled else { return }
 
-        let delay = max(0, Preferences.shared.autoActivateDelay)
+        let token = session
+        let delay = Preferences.shared.autoActivateDelay
         autoActivateTask = Task {
             try? await Task.sleep(for: .milliseconds(delay))
             guard !Task.isCancelled, self.session == token, self.isActive else { return }
@@ -1585,111 +965,7 @@ final class SwitcherController {
             // is merely scrolling past is not something they can undo.
             WindowActions.activate(pid: app.pid, openDefaultWindow: false)
         } else if let window = model.selectedWindowInfo {
-            // Parked in `raiseTask` so the commit that follows cancels it. This raise is a
-            // preview of a selection the user is still moving through, and it must not
-            // outlive the choice that replaces it — the same 1.6 s of front-most
-            // re-assertion that made two quick switches fight each other.
-            raiseTask?.cancel()
-            raiseTask = Task {
-                _ = await AXCore.shared.raise(window: window.id, pid: window.pid,
-                                              crossSpaces: false)
-            }
-        }
-    }
-
-    // MARK: - Full-size preview on hover
-
-    /// Follows `model.hoveredWindow` for as long as the session lasts.
-    ///
-    /// `withObservationTracking` fires once per change, so the re-arm at the end is not
-    /// optional — dropping it would make the preview work exactly one time per session.
-    /// The hop into a `Task` is what lets the new value be read: `onChange` runs *before*
-    /// the mutation is committed.
-    ///
-    /// The tracking is unconditional and only the preview work sits behind the preference.
-    /// Sweeping the pointer across the cards is the one way of browsing that produces no
-    /// keystrokes at all, so with the preference guarding the whole method a user who has
-    /// previews switched off could browse with the mouse past the idle backstop and have
-    /// the session cancelled out from under them.
-    private func watchHover(token: Int) {
-        withObservationTracking {
-            _ = model.hoveredWindow
-        } onChange: {
-            Task { @MainActor in
-                guard self.session == token, self.isActive else { return }
-                self.noteInteraction()
-                if self.model.appearance.showFullSizePreviewOnHover {
-                    self.hoverChanged(token: token)
-                }
-                self.watchHover(token: token)
-            }
-        }
-    }
-
-    private func hoverChanged(token: Int) {
-        hoverTask?.cancel()
-
-        guard let id = model.hoveredWindow,
-              let window = model.windows.first(where: { $0.id == id })
-        else {
-            guard model.fullSizeWindow != nil else { return }
-            model.fullSizeWindow = nil
-            model.fullSizeImage = nil
-            relayout()
-            return
-        }
-
-        let configuredDelay = max(0, model.appearance.fullSizePreviewDelay)
-        let dwell = min(Double(configuredDelay) / 1_000, 1.2)
-        guard let screen = currentScreen else { return }
-        // Asked for at the size the view will draw it, in pixels: `FullSizePreview` owns
-        // that sum, so calling it here is what stops a capture arriving at the wrong
-        // resolution when the cap changes.
-        let targetWidth = FullSizePreview.size(forAspectRatio: window.aspectRatio,
-                                               on: screen).width * screen.backingScaleFactor
-
-        hoverTask = Task {
-            var intent = HoverIntentTracker(stableRadius: 6, dwell: dwell, timeout: 1.2)
-            while true {
-                guard !Task.isCancelled, self.session == token,
-                      self.model.hoveredWindow == id else { return }
-                let decision = intent.update(
-                    candidate: id,
-                    point: NSEvent.mouseLocation,
-                    time: ProcessInfo.processInfo.systemUptime
-                )
-                switch decision {
-                case .waiting:
-                    try? await Task.sleep(for: .milliseconds(50))
-                case .ready:
-                    break
-                case .abandoned:
-                    return
-                }
-                if decision == .ready { break }
-            }
-
-            // Captured before the panel grows, not after: presenting first and awaiting the
-            // image afterwards is what made HyperDock's equivalent flash the *previous*
-            // window's picture for a frame.
-            let thumbnail = await ThumbnailEngine.shared.fullSize(window, targetWidth: targetWidth)
-            guard !Task.isCancelled, self.session == token, self.model.hoveredWindow == id else { return }
-
-            // Its own slot, not the tile's image. Written into `model.thumbnails` this
-            // capture outlived every use it had: at `min(visibleFrame.width * 0.5, 900)`
-            // pt × 2 it is roughly 1800×1126 BGRA, ~8 MB, and that dictionary is only ever
-            // emptied by the next `begin` — so one hover-browse left one of these per card
-            // hanging until the user opened the switcher again, or until the process died
-            // if they never did. The engine's own prune cannot reach them either;
-            // `ThumbnailEngine.fullSize` deliberately does not cache. Overwriting the tile
-            // saved a ~340 KB copy of the small image and paid megabytes for it.
-            //
-            // The id travels with the image because `fullSizeWindow` is assigned even when
-            // the capture came back nil; without it the view would pair a stale picture
-            // with the window now under the pointer.
-            self.model.fullSizeImage = thumbnail.map { (id: id, thumbnail: $0) }
-            self.model.fullSizeWindow = id
-            self.relayout()
+            committer.preview(window)
         }
     }
 
@@ -1808,14 +1084,4 @@ final class SwitcherController {
         captureThumbnails()
         relayout()
     }
-
-    // MARK: - Helpers
-
-    /// Wraps a possibly out-of-range offset into `0..<count`, which is where the deferred
-    /// selection from `begin` ends up.
-    private func wrapped(_ index: Int, count: Int) -> Int {
-        guard count > 0 else { return -1 }
-        return ((index % count) + count) % count
-    }
-
 }

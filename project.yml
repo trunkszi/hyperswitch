@@ -23,8 +23,8 @@ settings:
     # must be marked `nonisolated` (SE-0449).
     SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
     SWIFT_STRICT_CONCURRENCY: complete
-    MARKETING_VERSION: "1.0.1"
-    CURRENT_PROJECT_VERSION: "2"
+    MARKETING_VERSION: "1.0.2"
+    CURRENT_PROJECT_VERSION: "3"
     # Signing is done by scripts/build.sh after the build, not here: it picks the local
     # certificate from scripts/setup-signing.sh when present so TCC grants survive a
     # rebuild, and falls back to ad-hoc. Never import an identity interactively —
@@ -57,6 +57,10 @@ targets:
         # App Sandbox MUST stay off: sandboxed processes cannot call
         # AXUIElementCopyAttributeValue against other applications.
         ENABLE_APP_SANDBOX: NO
+        # Xcode otherwise moves the real executable into HyperSwitch.debug.dylib, which the
+        # hardened runtime refuses to load from a locally signed copy: a self-signed
+        # certificate has no team identifier for library validation to match.
+        ENABLE_DEBUG_DYLIB: NO
       configs:
         Debug:
           SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG
@@ -67,7 +71,6 @@ targets:
           SWIFT_ACTIVE_COMPILATION_CONDITIONS: ""
           CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
           ENABLE_CODE_COVERAGE: NO
-          ENABLE_DEBUG_DYLIB: NO
           SWIFT_COMPILATION_MODE: wholemodule
           SWIFT_OPTIMIZATION_LEVEL: "-O"
     dependencies:
@@ -89,3 +92,18 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
     dependencies:
       - target: HyperSwitch
+
+schemes:
+  HyperSwitch:
+    build:
+      targets:
+        HyperSwitch: all
+        HyperSwitchTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - HyperSwitchTests
+    archive:
+      config: Release

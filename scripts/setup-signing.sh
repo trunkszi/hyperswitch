@@ -1,13 +1,37 @@
 #!/bin/bash
 set -euo pipefail
 
+# Creates the self-signed identity build.sh signs with, in a keychain of its own.
+#
+# Permissions are granted to the signature, so replacing a working identity costs both grants.
+# An existing one is therefore kept unless --force is given, and comes back if creating its
+# replacement fails.
+#
+# The private key can be used by codesign without a prompt. Any process running as this user
+# can run codesign, so this identity vouches for "built on this Mac", not for more than that.
+
 KEYCHAIN_NAME="hyperswitch-signing"
 KEYCHAIN="$HOME/Library/Keychains/${KEYCHAIN_NAME}.keychain-db"
 KEYCHAIN_REF="${KEYCHAIN_NAME}.keychain"
-PASSWORD="hyperswitch-local"
+PASSWORD="$(openssl rand -hex 24)"
+PASSWORD_FILE="$HOME/Library/Application Support/HyperSwitch/signing-keychain-password"
 IDENTITY="HyperSwitch Local Signing"
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+COMMITTED=""
+CHANGED=""
+
+FORCE=""
+if [ "${1:-}" = "--force" ]; then FORCE=1; fi
+
+if [ -f "$KEYCHAIN" ] && [ -z "$FORCE" ]; then
+  EXISTING=$(security find-identity "$KEYCHAIN" 2>/dev/null || true)
+  if grep -qF "$IDENTITY" <<<"$EXISTING"; then
+    rm -rf "$WORK"
+    echo "==> '$IDENTITY' already exists; keeping it."
+    echo "    Replace it with --force. macOS will then ask for both permissions again."
+    exit 0
+  fi
+fi
 
 BASELINE_AGENT="$(pgrep -x SecurityAgent | head -1 || true)"
 
@@ -20,22 +44,37 @@ guard() {
     echo "!! A SecurityAgent prompt appeared during: $step"
     echo "!! Dismissing it and aborting so the screen does not lock up."
     kill -9 "$now" 2>/dev/null || true
-    rollback
     exit 1
   fi
 }
 
 ORIGINAL_KEYCHAINS="$(security list-keychains -d user | sed -e 's/^[[:space:]]*"//' -e 's/"$//')"
 
-rollback() {
-  echo "==> Rolling back"
-  security delete-keychain "$KEYCHAIN_REF" 2>/dev/null || true
-  # shellcheck disable=SC2086
-  echo "$ORIGINAL_KEYCHAINS" | tr '\n' '\0' | xargs -0 security list-keychains -d user -s 2>/dev/null || true
-  echo "==> Rolled back. The build script will keep using ad-hoc signing."
+restore_search_list() {
+  tr '\n' '\0' <<<"$ORIGINAL_KEYCHAINS" | xargs -0 security list-keychains -d user -s
 }
 
-echo "==> Removing any previous signing keychain"
+finish() {
+  local status=$?
+  if [ -n "$CHANGED" ] && [ -z "$COMMITTED" ]; then
+    echo "==> Rolling back"
+    security delete-keychain "$KEYCHAIN_REF" 2>/dev/null || true
+    if [ -f "$WORK/previous.keychain-db" ]; then
+      cp -p "$WORK/previous.keychain-db" "$KEYCHAIN"
+      echo "    the previous identity is back in place"
+    fi
+    restore_search_list || echo "!! could not restore the keychain search list"
+  fi
+  rm -rf "$WORK"
+  exit "$status"
+}
+trap finish EXIT
+
+if [ -f "$KEYCHAIN" ]; then
+  echo "==> Setting the previous signing keychain aside"
+  cp -p "$KEYCHAIN" "$WORK/previous.keychain-db"
+fi
+CHANGED=1
 security delete-keychain "$KEYCHAIN_REF" 2>/dev/null || true
 
 echo "==> Creating dedicated keychain (login keychain untouched)"
@@ -66,14 +105,13 @@ if ! export_p12 -legacy; then
   export_p12 -macalg sha1 -certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES || {
     echo "!! Could not produce a PKCS#12 macOS will accept:"
     sed 's/^/     /' "$WORK/p12err"
-    rollback
     exit 1
   }
 fi
 
 echo "==> Importing into the dedicated keychain"
 security import "$WORK/identity.p12" -k "$KEYCHAIN_REF" -P "$PASSWORD" \
-  -T /usr/bin/codesign -T /usr/bin/security -A >/dev/null
+  -T /usr/bin/codesign -T /usr/bin/security >/dev/null
 guard "import"
 
 echo "==> Pre-authorising codesign to use the private key"
@@ -87,9 +125,9 @@ echo "==> Adding the keychain to the search list"
 guard "list-keychains"
 
 echo "==> Verifying the identity is present"
-if ! security find-identity "$KEYCHAIN_REF" | grep -q "$IDENTITY"; then
+CREATED=$(security find-identity "$KEYCHAIN_REF")
+if ! grep -qF "$IDENTITY" <<<"$CREATED"; then
   echo "!! Identity not found in the keychain."
-  rollback
   exit 1
 fi
 
@@ -99,10 +137,14 @@ clang -o "$PROBE" "$WORK/probe.c" 2>/dev/null
 if ! codesign --force --sign "$IDENTITY" --keychain "$KEYCHAIN" "$PROBE" 2>"$WORK/err"; then
   echo "!! codesign failed:"
   sed 's/^/     /' "$WORK/err"
-  rollback
   exit 1
 fi
 guard "codesign probe"
+
+# build.sh unlocks the keychain with this after a reboot.
+mkdir -p "$(dirname "$PASSWORD_FILE")"
+(umask 077 && rm -f "$PASSWORD_FILE" && printf '%s' "$PASSWORD" > "$PASSWORD_FILE")
+COMMITTED=1
 
 echo "==> Probe signed. Designated requirement:"
 codesign -d -r- "$PROBE" 2>&1 | sed 's/^/     /'

@@ -22,5 +22,4 @@ nonisolated enum Log {
     static let windows = Logger(subsystem: subsystem, category: "windows")
     static let thumbnails = Logger(subsystem: subsystem, category: "thumbnails")
     static let permissions = Logger(subsystem: subsystem, category: "permissions")
-    static let debugBridge = Logger(subsystem: subsystem, category: "debug")
 }
